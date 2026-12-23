@@ -1,0 +1,190 @@
+import type { TripUpdate } from './feed';
+import { byKind, COLOR, KINDS, type Network, type Route, type Stop } from './network';
+import { STALE_S, type Fleet, type Vehicle } from './vehicles';
+
+export type View =
+  | { at: 'home' }
+  | { at: 'route'; id: string }
+  | { at: 'vehicle'; id: string }
+  | { at: 'stop'; ix: number }
+  | { at: 'choose'; routes: string[] };
+
+const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const clock = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', timeZone: 'America/Chicago' });
+const badge = (r: Route) => `<b class="badge" style="background:${COLOR[r.kind]}">${esc(r.short)}</b>`;
+const isHead = (h: string) => (h ? `to ${esc(h)}` : '');
+
+export function when(time: number, now: number): string {
+  const min = Math.floor((time - now) / 60);
+  return min < 1 ? 'Now' : min < 60 ? `${min} min` : clock.format(time * 1000);
+}
+
+export function ago(s: number): string {
+  return s < 90 ? `${Math.max(0, Math.round(s))} seconds ago` : `${Math.round(s / 60)} minutes ago`;
+}
+
+export class Panel {
+  view: View = { at: 'home' };
+  query = '';
+  updates: TripUpdate[] | null = null;
+  updatesFailed = false;
+
+  constructor(private readonly sign: HTMLElement, private readonly body: HTMLElement, private readonly net: Network, private readonly fleet: Fleet, private readonly go: (v: View) => void) {
+    const click = (e: Event) => {
+      const el = (e.target as Element).closest<HTMLElement>('[data-go]');
+      if (el) this.go(JSON.parse(el.dataset.go!));
+    };
+    sign.addEventListener('click', click);
+    body.addEventListener('click', click);
+    sign.addEventListener('input', (e) => {
+      this.query = (e.target as HTMLInputElement).value;
+      this.renderBody();
+    });
+    sign.addEventListener('focusin', (e) => {
+      if ((e.target as Element).id === 'search') document.body.classList.add('searching');
+    });
+  }
+
+  render() {
+    document.body.dataset.view = this.view.at;
+    this.sign.innerHTML = this.header();
+    this.renderBody();
+  }
+
+  renderBody() {
+    // Live data re-renders this often, so keep keyboard focus on the same item.
+    const key = (document.activeElement as HTMLElement | null)?.dataset?.go;
+    const html = this[this.view.at]();
+    if (this.body.innerHTML !== html) this.body.innerHTML = html;
+    if (key) this.body.querySelector<HTMLElement>(`[data-go='${CSS.escape(key)}']`)?.focus({ preventScroll: true });
+    this.tick();
+  }
+
+  /** Cheap once-a-second refresh of the "seen ... ago" text. */
+  tick() {
+    const el = document.getElementById('age');
+    const v = this.view.at === 'vehicle' ? this.fleet.get(this.view.id)?.v : undefined;
+    if (!el || !v) return;
+    const s = Date.now() / 1000 - v.fix.time;
+    el.textContent = `Last seen ${ago(s)}`;
+    el.classList.toggle('stale', s > STALE_S);
+  }
+
+  private link(v: View, inner: string, cls = 'row') {
+    return `<button type="button" class="${cls}" data-go='${esc(JSON.stringify(v))}'>${inner}</button>`;
+  }
+
+  private header(): string {
+    const v = this.view;
+    if (v.at === 'home') {
+      return `<h1>Austin, by transit</h1><input id="search" type="search" placeholder="Find a route or stop" aria-label="Find a route or stop" autocomplete="off" value="${esc(this.query)}">`;
+    }
+    const back = this.link({ at: 'home' }, 'All routes', 'back');
+    const sign = (n: string, text: string) => `${back}<h1 class="blind">${n ? `<span>${esc(n)}</span> ` : ''}${esc(text)}</h1>`;
+    if (v.at === 'route') {
+      const r = this.net.routes.get(v.id)!;
+      return sign(r.short, r.name);
+    }
+    if (v.at === 'vehicle') {
+      const t = this.fleet.get(v.id)?.v;
+      return t ? sign(t.route.short, t.pattern?.h || t.route.name) : sign('', 'Trip ended');
+    }
+    if (v.at === 'stop') return sign('', this.net.stops[v.ix].name);
+    return sign('', 'Which route?');
+  }
+
+  private routeRow(r: Route, live: Map<string, number>) {
+    const n = live.get(r.id) ?? 0;
+    return this.link({ at: 'route', id: r.id }, `${badge(r)}<span>${esc(r.name)}</span><small>${n ? `${n} live` : ''}</small>`, n ? 'row' : 'row idle');
+  }
+
+  private live() {
+    const n = new Map<string, number>();
+    for (const v of this.fleet.all()) n.set(v.route.id, (n.get(v.route.id) ?? 0) + 1);
+    return n;
+  }
+
+  private home(): string {
+    const live = this.live();
+    const q = this.query.trim().toLowerCase();
+    if (q) {
+      const words = q.split(/\s+/);
+      const has = (s: string) => words.every((w) => s.toLowerCase().includes(w));
+      const routes = [...this.net.routes.values()].filter((r) => has(`${r.short} ${r.name}`)).sort((a, b) => Number(b.short === q) - Number(a.short === q) || byKind(a, b));
+      const exact = routes.some((r) => r.short === q); // "801" means the route, not 1801 S 1st
+      const stops = this.net.stops.filter((s) => s.id === q || (!exact && has(s.name))).slice(0, 25);
+      if (!routes.length && !stops.length) return `<p class="note">Nothing matches “${esc(this.query.trim())}”. Try a route number, a street, or the stop ID printed on the sign.</p>`;
+      return routes.map((r) => this.routeRow(r, live)).join('') + (stops.length ? `<h2>Stops</h2>${stops.map((s) => this.stopRow(s)).join('')}` : '');
+    }
+    return KINDS.map((k) => {
+      const rs = [...this.net.routes.values()].filter((r) => r.kind === k.kind).sort(byKind);
+      return `<h2>${k.label}</h2>${rs.map((r) => this.routeRow(r, live)).join('')}`;
+    }).join('');
+  }
+
+  private stopRow(s: Stop) {
+    return this.link({ at: 'stop', ix: s.ix }, `<span>${esc(s.name)}<small>Stop ${esc(s.id)}, routes ${this.net.routesAt(s.routes).map((r) => esc(r.short)).join(', ')}</small></span>`);
+  }
+
+  private choose(): string {
+    const live = this.live();
+    const v = this.view as Extract<View, { at: 'choose' }>;
+    return `<p class="note">These all run along the line you tapped.</p>${this.net.routesAt(v.routes).map((r) => this.routeRow(r, live)).join('')}`;
+  }
+
+  private route(): string {
+    const { id } = this.view as Extract<View, { at: 'route' }>;
+    const vs = this.fleet.all().filter((v) => v.route.id === id);
+    const list = vs.sort((a, b) => (a.pattern?.d ?? 0) - (b.pattern?.d ?? 0) || a.nextStop - b.nextStop).map((v) => this.vehicleRow(v)).join('');
+    const dirs = this.net.mainPatterns(id).map((p) => `<details><summary>Stops ${isHead(p.h)}</summary>${p.st.map((ix) => this.link({ at: 'stop', ix }, esc(this.net.stops[ix].name), 'stopline')).join('')}</details>`).join('');
+    return `<h2>Out right now</h2>${list || '<p class="note">Nothing on this route is reporting a location right now.</p>'}<h2>Stops</h2>${dirs}`;
+  }
+
+  private vehicleRow(v: Vehicle) {
+    const next = v.pattern && this.net.stops[v.pattern.st[v.nextStop]];
+    return this.link({ at: 'vehicle', id: v.id }, `<span>${v.pattern?.h ? `To ${esc(v.pattern.h)}` : `Vehicle ${esc(v.id)}`}${next ? `<small>Next stop ${esc(next.name)}</small>` : ''}</span>`);
+  }
+
+  private waiting() {
+    return this.updatesFailed ? '<p class="note">Arrival times aren’t loading. Trying again shortly.</p>' : '<p class="note">Loading arrival times…</p>';
+  }
+
+  private vehicle(): string {
+    const { id } = this.view as Extract<View, { at: 'vehicle' }>;
+    const v = this.fleet.get(id)?.v;
+    if (!v) return '<p class="note">This vehicle is no longer reporting a trip. It may have reached the end of the line.</p>';
+    const route = this.link({ at: 'route', id: v.route.id }, `${badge(v.route)}<span>${esc(v.route.name)}<small>Show the whole route</small></span>`);
+    const head = `<p id="age" class="age"></p>${v.pattern && !v.onRoute ? '<p class="note">It’s away from its usual route, so it may be on a detour.</p>' : ''}${route}`;
+    if (!v.pattern) return head;
+    if (!this.updates) return head + this.waiting();
+    const now = Date.now() / 1000;
+    const times = new Map(this.updates.find((u) => u.tripId === v.fix.tripId)?.stops.filter((s) => !s.skipped).map((s) => [s.stopId, s.time]));
+    const rows = v.pattern.st.slice(v.nextStop).map((ix) => {
+      const s = this.net.stops[ix], t = times.get(s.id);
+      return this.link({ at: 'stop', ix }, `<span>${esc(s.name)}</span><time>${t && t > now - 60 ? when(t, now) : ''}</time>`, 'stopline');
+    });
+    return `${head}<h2>Next stops</h2>${rows.join('')}`;
+  }
+
+  private stop(): string {
+    const s = this.net.stops[(this.view as Extract<View, { at: 'stop' }>).ix];
+    const routes = `<h2>Routes here</h2>${this.net.routesAt(s.routes).map((r) => this.routeRow(r, this.live())).join('')}<p class="note">Stop ID ${esc(s.id)}</p>`;
+    if (!this.updates) return this.waiting() + routes;
+    const now = Date.now() / 1000;
+    const byTrip = new Map(this.fleet.all().map((v) => [v.fix.tripId, v]));
+    const due = this.updates
+      .filter((u) => !u.canceled)
+      .flatMap((u) => u.stops.filter((x) => x.stopId === s.id && !x.skipped && x.time > now - 30).map((x) => ({ u, time: x.time })))
+      // The last stop of a trip is only useful for getting off.
+      .filter(({ u }) => { const p = this.net.patternFor(u.tripId); return !p || p.st[p.st.length - 1] !== s.ix; })
+      .sort((a, b) => a.time - b.time)
+      .slice(0, 10);
+    const rows = due.map(({ u, time }) => {
+      const p = this.net.patternFor(u.tripId), r = this.net.routes.get(p?.r ?? u.routeId), v = byTrip.get(u.tripId);
+      if (!r) return '';
+      const inner = `${badge(r)}<span>${p?.h ? `To ${esc(p.h)}` : esc(r.name)}<small>${v ? 'On its way' : 'Not started yet'}</small></span><time>${when(time, now)}</time>`;
+      return this.link(v ? { at: 'vehicle', id: v.id } : { at: 'route', id: r.id }, inner, v ? 'row' : 'row idle');
+    });
+    return `<h2>Leaving next</h2>${rows.join('') || '<p class="note">Nothing due here in the next few hours.</p>'}${routes}`;
+  }
+}

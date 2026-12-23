@@ -1,0 +1,47 @@
+# atx-transit-map
+
+A live map of Austin that puts buses and trains first. Tap a vehicle to see where it's going, tap a stop to see what's coming, tap a street to see every route that runs along it.
+
+## Run it
+
+Needs Node 22+ and Python 3.10+ (standard library only).
+
+```sh
+npm install
+npm run data   # downloads the schedule (~48 MB) and writes public/data/
+npm run dev
+```
+
+`npm test` runs the unit tests. `npm run build` type-checks and builds to `dist/`.
+
+## How it works
+
+There is no server. GitHub Pages hosts everything except the live data, which the browser fetches itself.
+
+| Piece | Where | Updates |
+|---|---|---|
+| Routes, stops, trips | `scripts/build_data.py` boils the GTFS schedule down to ~300 KB gzipped | On every deploy, and daily |
+| Vehicle positions | `src/feed.ts`, from the Texas Open Data Portal | Every 15 s while the tab is visible |
+| Arrival times | Same, but only while a stop or vehicle is open (~430 KB each) | Every 30 s |
+| Base map | OpenFreeMap tiles, styled in `src/style.ts` | |
+
+`src/vehicles.ts` does the animation. Vehicles report about every 18 s, so each one glides along its route line to its latest reported position. The map therefore runs about one update behind, but never invents a place a bus hasn't been.
+
+### Things to know
+
+- **The live feed relies on undocumented behavior.** Browsers can only read it through the portal's metadata endpoint plus a byte-range request (details in `fetchFeed`). If that breaks, put a small caching proxy in front and build with `VITE_FEED_PROXY` set to its URL.
+- **Some published route shapes have holes.** `repair()` in the data script fills them from other trips on the same streets.
+- **Vehicles without a trip are hidden.** That's about a third of them: parked or running empty.
+- **GitHub pauses scheduled workflows** after 60 days without repo activity in public repos. If the schedule goes stale, buses on new trips lose their route line. Re-run the workflow to fix it.
+- The transit agency's [data terms](https://capmetro.org/metrolabs) don't allow its trademarks to be used with the data, so keep its name and logo out of the interface.
+
+## Deploy
+
+In the repo: **Settings → Pages → Source → GitHub Actions**. Every push to `main` then deploys.
+
+## Ideas for later
+
+- Trip planning (RAPTOR in a web worker), and "how far can I get in 30 minutes?"
+- Red Line single and double track, with a timetable simulation
+- Side-by-side lines where routes share a street
+- Service alerts
