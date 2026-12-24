@@ -23,7 +23,7 @@ describe('Path', () => {
 
 describe('Fleet', () => {
   const net = new Network({
-    routes: [{ id: '1', short: '1', name: 'Test', kind: 'local' }],
+    routes: [{ id: '1', short: '1', name: 'Test', kind: 'local', daily: 10 }],
     stops: [['a', 'A', 30.27, -97.74], ['b', 'B', 30.27, E1], ['c', 'C', 30.27, -97.74]],
     shapes: [[3027000, -9774000, 0, Math.round(E1 * 1e5) + 9774000, 0, -Math.round(E1 * 1e5) - 9774000]],
     patterns: [{ r: '1', d: 0, h: 'B', s: 0, st: [0, 1, 2], sd: [0, 1000, 2000], n: 1 }],

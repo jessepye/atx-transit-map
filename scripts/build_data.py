@@ -7,6 +7,8 @@ public/data/trips.json    trip id -> pattern index, to place live vehicles on a 
 Standard library only. Run with: npm run data
 """
 import csv, io, json, math, re, sys, time, urllib.request, zipfile
+from datetime import date
+from statistics import median
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -206,6 +208,16 @@ def main():
         uses[pat_ix[key]] += 1
     for i, p in enumerate(patterns):
         p["n"] = uses[i]
+
+    # Trips on a typical weekday, both directions: how the map decides which lines to draw boldly.
+    services = defaultdict(set)
+    for r in rows(z, "calendar_dates.txt"):
+        d = r["date"]
+        if r["exception_type"] == "1" and date(int(d[:4]), int(d[4:6]), int(d[6:])).weekday() < 5:
+            services[d].add(r["service_id"])
+    per_service = Counter((t["route_id"], t["service_id"]) for t in trips.values())
+    for r in routes.values():
+        r["daily"] = round(median([sum(per_service[r["id"], s] for s in on) for on in services.values()] or [0]))
 
     def delta(line):
         out, la, lo = [], 0, 0

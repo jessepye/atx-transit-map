@@ -29,7 +29,9 @@ The site opens in **Orbit**, a slow 3D circle around downtown (still 3D if the d
 
 `src/vehicles.ts` does the animation. Vehicles report about every 18 s, so each one glides along its route line to its latest reported position. The map therefore runs about one update behind, but never invents a place a bus hasn't been.
 
-The 3D vehicles are built in code in `src/models.ts` and drawn by three.js inside the map (`src/scene.ts`). The flat map uses drawn icons instead (`src/icons.ts`), seen from above with the route number on the roof. Arrows (ahead of the vehicle, or on its number label from a distance) are solid when a vehicle is moving and hollow when it's stopped. The models are a fixed 2.5x real size (`SCALE` in `src/map.ts`).
+The 3D vehicles are built in code in `src/models.ts` and drawn by three.js inside the map (`src/scene.ts`). The flat map uses drawn icons instead (`src/icons.ts`), seen from above with the route number on the roof. Arrows (ahead of the vehicle, or on its number label from a distance) are solid when a vehicle is moving and hollow when it's stopped. Orbit leaves the arrows out. The models are a fixed 5x real size (`SCALE` in `src/map.ts`). Zoomed out, vehicles become dots, except on a route you've picked.
+
+**Map** is for reading routes, so it stays quiet: rail and Rapid are boldest, then local routes with 100+ trips on a typical weekday, then the rest in a lighter shade. Outlined numbers name lines; solid ones are vehicles.
 
 ### Things to know
 

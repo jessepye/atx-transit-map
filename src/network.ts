@@ -1,7 +1,7 @@
 import { decode, Path, type LngLat } from './geo';
 
 export type Kind = 'rail' | 'rapid' | 'local' | 'express' | 'campus' | 'night';
-export interface Route { id: string; short: string; name: string; kind: Kind }
+export interface Route { id: string; short: string; name: string; kind: Kind; daily: number }
 export interface Stop { ix: number; id: string; name: string; pos: LngLat; routes: Set<string> }
 export interface Pattern { r: string; d: number; h: string; s: number; st: number[]; sd: number[]; n: number }
 
@@ -15,6 +15,10 @@ export const KINDS: { kind: Kind; label: string; color: string }[] = [
   { kind: 'night', label: 'Night Owl', color: '#5f6368' },
 ];
 export const COLOR = Object.fromEntries(KINDS.map((k) => [k.kind, k.color])) as Record<Kind, string>;
+
+/** Rail and Rapid, then local routes that run about every 15 minutes, then the rest. */
+export type Tier = 'top' | 'frequent' | 'regular';
+export const tier = (r: Route): Tier => (r.kind === 'rail' || r.kind === 'rapid' ? 'top' : r.daily >= 100 ? 'frequent' : 'regular');
 
 export class Network {
   readonly routes = new Map<string, Route>();
@@ -45,6 +49,11 @@ export class Network {
       if (p.r === routeId && p.n > (best.get(p.d)?.n ?? 0)) best.set(p.d, p);
     }
     return [...best.values()].sort((a, b) => a.d - b.d);
+  }
+
+  /** Leaves out detours and short turns, which only blur the overview. */
+  isUsual(p: Pattern): boolean {
+    return p.n >= 0.15 * Math.max(...this.mainPatterns(p.r).filter((m) => m.d === p.d).map((m) => m.n));
   }
 
   routesAt(ids: Iterable<string>): Route[] {

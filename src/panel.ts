@@ -1,5 +1,5 @@
 import type { TripUpdate } from './feed';
-import { byKind, COLOR, KINDS, type Network, type Route, type Stop } from './network';
+import { byKind, COLOR, KINDS, tier, type Network, type Route, type Stop } from './network';
 import { STALE_S, type Fleet, type Vehicle } from './vehicles';
 
 export type View =
@@ -116,10 +116,12 @@ export class Panel {
       if (!routes.length && !stops.length) return `<p class="note">Nothing matches “${esc(this.query.trim())}”. Try a route number, a street, or the stop ID printed on the sign.</p>`;
       return routes.map((r) => this.routeRow(r, live)).join('') + (stops.length ? `<h2>Stops</h2>${stops.map((s) => this.stopRow(s)).join('')}` : '');
     }
-    return KINDS.map((k) => {
-      const rs = [...this.net.routes.values()].filter((r) => r.kind === k.kind).sort(byKind);
-      return `<h2>${k.label}</h2>${rs.map((r) => this.routeRow(r, live)).join('')}`;
-    }).join('');
+    const all = [...this.net.routes.values()].sort(byKind);
+    return KINDS.flatMap((k) => {
+      const rs = all.filter((r) => r.kind === k.kind);
+      if (k.kind !== 'local') return [{ label: k.label, rs }];
+      return [{ label: 'Frequent local', rs: rs.filter((r) => tier(r) === 'frequent') }, { label: 'Local', rs: rs.filter((r) => tier(r) !== 'frequent') }];
+    }).filter((g) => g.rs.length).map((g) => `<h2>${g.label}</h2>${g.rs.map((r) => this.routeRow(r, live)).join('')}`).join('');
   }
 
   private stopRow(s: Stop) {
