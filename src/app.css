@@ -51,9 +51,9 @@ h2 + .stopline::before, #body summary + .stopline::before { top: 50%; }
 .stopline:last-child::before { bottom: 50%; }
 [data-view='vehicle'] h2 + .stopline::after { background: var(--amber); }
 #body summary { padding: 12px 16px; cursor: pointer; }
-.out { display: flex; gap: 8px; margin: 12px 16px 4px; }
-.out a { flex: 1; display: grid; place-items: center; min-height: 44px; border: 1px solid #c4c7cc; border-radius: 6px; color: #1a57b0; font-weight: 600; text-decoration: none; }
-.out a:hover { background: #f1f3f4; }
+/* Shares a line with the first heading. The padding makes it easier to tap than it looks. */
+.out { float: right; margin: 6px 4px 0 0; padding: 12px; font-size: 15px; line-height: 1.35; color: var(--soft); text-decoration-color: #c4c7cc; text-underline-offset: 3px; }
+.out:hover { color: var(--ink); }
 .note { margin: 12px 16px; color: var(--soft); }
 .age { margin: 12px 16px 4px; font-weight: 600; }
 .age.stale { color: #a8480a; }
