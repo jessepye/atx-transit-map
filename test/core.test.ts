@@ -3,6 +3,7 @@ import { PbfWriter } from 'pbf';
 import { decode, Path, type LngLat } from '../src/geo';
 import { parseTripUpdates, parseVehicles } from '../src/feed';
 import { Network } from '../src/network';
+import { anchors, LINES, STATIONS } from '../src/diagram';
 import { Fleet } from '../src/vehicles';
 
 // Out 1 km east, then back along the same street.
@@ -68,5 +69,25 @@ describe('feeds', () => {
     const w = new PbfWriter();
     w.writeMessage(2, (_, p) => p.writeMessage(3, (_, u) => u.writeMessage(1, (_, t) => { t.writeStringField(1, 'x'); t.writeVarintField(4, 3); }, null), null), null);
     expect(parseTripUpdates(w.finish())[0].canceled).toBe(true);
+  });
+});
+
+describe('diagram', () => {
+  const line = LINES.find((l) => l.id === '801')!;
+  const calls = line.stops.map(([, ix]) => STATIONS[ix]);
+  const net = (order: typeof calls) => new Network({
+    routes: [{ id: '801', short: '801', name: 'Test', kind: 'rapid', daily: 190 }],
+    stops: order.map((s, i) => [String(i), s.name, s.at[1], s.at[0]]),
+    shapes: [[3027000, -9774000, 100, 0]],
+    patterns: [{ r: '801', d: 0, h: '', s: 0, st: order.map((_, i) => i), sd: order.map((_, i) => i * 1000), n: 1 }],
+  }, {});
+  const steady = (a: [number, number][], dir: number) => a.every((x, i) => !i || (x[0] > a[i - 1][0] && dir * (x[1] - a[i - 1][1]) > 0));
+
+  it('matches every station, in both directions', () => {
+    for (const [order, dir] of [[calls, 1], [[...calls].reverse(), -1]] as const) {
+      const n = net([...order]), a = anchors(n, n.patterns[0]);
+      expect(a.length).toBeGreaterThan(calls.length * 0.9);
+      expect(steady(a, dir)).toBe(true);
+    }
   });
 });

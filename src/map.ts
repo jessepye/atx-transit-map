@@ -8,12 +8,13 @@ import { STALE_S, type Fleet, type Vehicle } from './vehicles';
 import { heading, metres, offset, type LngLat } from './geo';
 import { arrowIcon, ICON_RATIO, iconLength, vehicleIcon } from './icons';
 import { TRAINSETS } from './models';
+import { Diagram, inDiagram, LINE_COLOR, STATIONS } from './diagram';
 import { VehicleScene, type Placement } from './scene';
 
 setWorkerUrl(workerUrl);
 
-/** Map is flat and north-up. 3D is tilted. Orbit is 3D, circling downtown by itself. */
-export type Mode = 'map' | '3d' | 'orbit';
+/** Diagram is the subway-style drawing. Map is flat and north-up. 3D is tilted. Orbit is 3D, circling downtown by itself. */
+export type Mode = 'diagram' | 'map' | '3d' | 'orbit';
 
 const DOWNTOWN: LngLat = [-97.7427, 30.2681]; // Congress Avenue around 6th
 const ORIGIN = MercatorCoordinate.fromLngLat(DOWNTOWN);
@@ -39,7 +40,7 @@ const metresPerPixel = (zoom: number) => (156543 * Math.cos((30.27 * Math.PI) / 
 /** Pixels from the ground up to a vehicle's number label in 3D. */
 const lift = (zoom: number) => 16 + 1.15 * 2 ** (zoom - 12);
 
-export type Hit = { vehicle: string } | { stop: number } | { routes: string[] } | null;
+export type Hit = { vehicle: string } | { stop: number } | { station: number } | { routes: string[] } | null;
 
 const kindColor = ['match', ['get', 'kind'], ...KINDS.flatMap((k) => [k.kind, k.color]), '#666'] as unknown as ExpressionSpecification;
 /** Solid pale versions for faded lines: see-through ones build up where routes overlap. */
@@ -53,6 +54,7 @@ export class TransitMap {
   private focus: string[] | null = null;
   private selected: string | null = null;
   mode: Mode = 'map';
+  private started = false;
   private readonly scene: VehicleScene;
   private readonly signs = new Map<string, number>();
   private shown: { id: string; pos: LngLat; dim: boolean }[] = [];
@@ -61,8 +63,11 @@ export class TransitMap {
   private following: string | null = null;
   private followFrom = 0;
 
+  readonly diagram: Diagram;
+  private readonly mapLayers: string[] = [];
+
   get tilted() {
-    return this.mode !== 'map';
+    return this.mode === '3d' || this.mode === 'orbit';
   }
 
   constructor(el: HTMLElement, private readonly net: Network, private readonly onPick: (hit: Hit) => void, private readonly onMode: (m: Mode) => void) {
@@ -75,12 +80,16 @@ export class TransitMap {
     }
     for (const r of net.routes.values()) this.signs.set(r.id, text.push([r.short, r.name]) - 1);
     this.scene = new VehicleScene(text);
+    this.diagram = new Diagram(this.gl, net);
   }
 
   async ready() {
     if (!this.gl.isStyleLoaded()) await new Promise<void>((ok) => this.gl.once('style.load', () => ok()));
     this.addLayers();
     this.gl.setSky(sky);
+    this.mapLayers.push(...this.gl.getStyle().layers.map((l) => l.id), 'vehicle-3d');
+    for (const [id, color] of LINE_COLOR) this.gl.addImage(`line-${id}`, pill(this.net.routes.get(id)?.short ?? id, color, '#fff'), { pixelRatio: 2 });
+    this.diagram.addLayers();
     // Any grab of the map means "let me drive".
     for (const type of ['mousedown', 'touchstart', 'wheel'] as const) this.gl.on(type, () => {
       this.following = null;
@@ -159,6 +168,17 @@ export class TransitMap {
       const off = (f: any) => { const p = this.gl.project(f.geometry.coordinates); return Math.hypot(p.x - x, p.y - y); };
       return seen.sort((a, b) => off(a) - off(b));
     };
+    if (this.mode === 'diagram') {
+      const near = this.diagram.shown.filter((v) => !v.dim).map((v) => { const p = this.gl.project(v.pos); return { id: v.id, off: Math.hypot(p.x - x, p.y - y) }; }).sort((a, b) => a.off - b.off)[0];
+      const at = (layers: string[], n: number) => this.gl.queryRenderedFeatures([[x - n, y - n], [x + n, y + n]], { layers });
+      const station = at(['d-dot', 'd-station', 'd-station-edge'], 2)[0] ?? at(['d-name', 'd-name-hub'], 1)[0];
+      if (station && !(near && near.off < 7)) return { station: Number(station.properties.ix) };
+      if (near && near.off < 13) return { vehicle: near.id };
+      const nearby = at(['d-dot', 'd-station-edge'], 9)[0];
+      if (nearby) return { station: Number(nearby.properties.ix) };
+      const lines = new Set(at(['d-end'], 2).concat(at(['d-line'], 4)).map((f) => String(f.properties.r)));
+      return lines.size ? { routes: [...lines] } : null;
+    }
     // A route number is an exact target, so it goes first.
     const [name] = near(SHIELDS.map(([id]) => id), 2);
     if (name) return { routes: [String(name.properties.r)] };
@@ -191,7 +211,25 @@ export class TransitMap {
     };
   }
 
+  private drawDiagram(fleet: Fleet, now: number) {
+    const wall = Date.now() / 1000;
+    this.diagram.shown = [];
+    const features: Feature[] = [];
+    for (const { v, moving, along } of fleet.frame(now)) {
+      const spot = this.diagram.place(v.pattern, along);
+      if (!spot) continue;
+      const dim = this.focus !== null && !this.focus.includes(v.route.id);
+      this.diagram.shown.push({ id: v.id, pos: spot.pos, dim });
+      features.push({ type: 'Feature', properties: { id: v.id, bearing: spot.bearing, moving, dim, stale: wall - v.fix.time > STALE_S }, geometry: { type: 'Point', coordinates: spot.pos } });
+    }
+    this.diagram.draw(features);
+  }
+
   draw(fleet: Fleet, now: number) {
+    if (this.mode === 'diagram') {
+      this.drawDiagram(fleet, now);
+      return;
+    }
     const wall = Date.now() / 1000, zoom = this.gl.getZoom(), turn = this.gl.getBearing();
     const metresPerPx = metresPerPixel(zoom);
     const c = this.gl.getCenter(), middle: LngLat = [c.lng, c.lat];
@@ -260,7 +298,8 @@ export class TransitMap {
   }
 
   /** Fade everything except these routes. Null shows the whole network. */
-  highlight(routeIds: string[] | null, stops: Stop[] = [], bigStop: number | null = null, vehicle: string | null = null) {
+  highlight(routeIds: string[] | null, stops: Stop[] = [], bigStop: number | null = null, vehicle: string | null = null, station: number | null = null) {
+    this.diagram.highlight(routeIds, station);
     this.focus = routeIds;
     this.selected = vehicle;
     this.following = null;
@@ -275,8 +314,33 @@ export class TransitMap {
   }
 
   setMode(mode: Mode, move = true) {
+    const was = this.mode;
     this.mode = mode;
     const on = this.tilted, { gl } = this;
+    const flip = (was === 'diagram') !== (mode === 'diagram') || !this.started;
+    if (flip) {
+      const show = (ids: string[], yes: boolean) => { for (const id of ids) gl.setLayoutProperty(id, 'visibility', yes ? 'visible' : 'none'); };
+      show(this.mapLayers, mode !== 'diagram');
+      show(this.diagram.layers, mode === 'diagram');
+      this.started = true;
+    }
+    if (mode === 'diagram') {
+      this.following = null;
+      gl.dragRotate.disable();
+      gl.touchZoomRotate.disableRotation();
+      gl.touchPitch.disable();
+      this.onMode(mode);
+      gl.setMaxZoom(12.6);
+      gl.jumpTo({ pitch: 0, bearing: 0 });
+      if (move) this.fitDiagram();
+      return;
+    }
+    gl.setMaxZoom(20);
+    gl.dragRotate.enable();
+    gl.touchZoomRotate.enableRotation();
+    gl.touchPitch.enable();
+    // The drawing isn't to scale, so its camera position means nothing on the real map.
+    if (flip && move && mode !== 'orbit') gl.jumpTo({ center: DOWNTOWN, zoom: mode === 'map' ? 12.6 : 14.6 });
     for (const [id] of SHIELDS) gl.setLayoutProperty(id, 'visibility', on ? 'none' : 'visible');
     gl.setLayoutProperty('pill', 'visibility', on ? 'visible' : 'none');
     // In Orbit the vehicles are big enough to show their own direction, so skip the arrows.
@@ -301,6 +365,23 @@ export class TransitMap {
     else gl.easeTo({ pitch: 0, bearing: 0, zoom: Math.min(gl.getZoom(), 12.9), duration });
   }
 
+  /** Frame the whole drawing, or just some of its lines. */
+  fitDiagram(routes?: string[]) {
+    const b = new LngLatBounds();
+    for (const p of this.diagram.points(routes)) b.extend(p);
+    this.gl.fitBounds(b, { padding: this.padding(34), duration: this.started && motionOk() ? 600 : 0 });
+  }
+
+  goStation(ix: number) {
+    const [a, b] = STATIONS[ix].bar;
+    this.go([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], 11.6);
+  }
+
+  /** Can this view show that route? */
+  covers(route: string) {
+    return this.mode !== 'diagram' || inDiagram(route);
+  }
+
   fit(patterns: Pattern[]) {
     const b = new LngLatBounds();
     for (const p of patterns) for (const c of this.net.paths[p.s].line) b.extend(c);
@@ -320,7 +401,7 @@ export class TransitMap {
 
   /** Keep whatever we're showing clear of the panel. */
   private padding(p: number) {
-    return innerWidth <= 720 ? { top: p, left: p, right: p, bottom: p + innerHeight * 0.45 } : { top: p, right: p, bottom: p, left: p + 380 };
+    return innerWidth <= 720 ? { top: p, left: p, right: p, bottom: p + (document.body.dataset.view === 'home' ? 120 : innerHeight * 0.45) } : { top: p, right: p, bottom: p, left: p + 380 };
   }
 }
 

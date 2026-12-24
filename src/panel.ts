@@ -1,4 +1,6 @@
 import type { TripUpdate } from './feed';
+import { LINE_COLOR, STATIONS } from './diagram';
+import { metres } from './geo';
 import { byKind, COLOR, KINDS, tier, type Network, type Route, type Stop } from './network';
 import { STALE_S, type Fleet, type Vehicle } from './vehicles';
 
@@ -7,11 +9,11 @@ export type View =
   | { at: 'route'; id: string }
   | { at: 'vehicle'; id: string }
   | { at: 'stop'; ix: number }
+  | { at: 'station'; ix: number }
   | { at: 'choose'; routes: string[] };
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const clock = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', timeZone: 'America/Chicago' });
-const badge = (r: Route) => `<b class="badge" style="background:${COLOR[r.kind]}">${esc(r.short)}</b>`;
 const isHead = (h: string) => (h ? `to ${esc(h)}` : '');
 
 export function when(time: number, now: number): string {
@@ -70,6 +72,14 @@ export class Panel {
     el.classList.toggle('stale', s > STALE_S);
   }
 
+  /** Set while the diagram is showing, where every line has a colour of its own. */
+  lineColors = false;
+
+  private badge(r: Route) {
+    const color = (this.lineColors && LINE_COLOR.get(r.id)) || COLOR[r.kind];
+    return `<b class="badge" style="background:${color}">${esc(r.short)}</b>`;
+  }
+
   private link(v: View, inner: string, cls = 'row') {
     return `<button type="button" class="${cls}" data-go='${esc(JSON.stringify(v))}'>${inner}</button>`;
   }
@@ -90,12 +100,13 @@ export class Panel {
       return t ? sign(t.route.short, t.pattern?.h || t.route.name) : sign('', 'Trip ended');
     }
     if (v.at === 'stop') return sign('', this.net.stops[v.ix].name);
+    if (v.at === 'station') return sign('', STATIONS[v.ix].name);
     return sign('', 'Which route?');
   }
 
   private routeRow(r: Route, live: Map<string, number>) {
     const n = live.get(r.id) ?? 0;
-    return this.link({ at: 'route', id: r.id }, `${badge(r)}<span>${esc(r.name)}</span><small>${n ? `${n} live` : ''}</small>`, n ? 'row' : 'row idle');
+    return this.link({ at: 'route', id: r.id }, `${this.badge(r)}<span>${esc(r.name)}</span><small>${n ? `${n} live` : ''}</small>`, n ? 'row' : 'row idle');
   }
 
   private live() {
@@ -117,6 +128,10 @@ export class Panel {
       return routes.map((r) => this.routeRow(r, live)).join('') + (stops.length ? `<h2>Stops</h2>${stops.map((s) => this.stopRow(s)).join('')}` : '');
     }
     const all = [...this.net.routes.values()].sort(byKind);
+    if (this.lineColors) {
+      const row = (r: Route) => this.routeRow(r, live);
+      return `<h2>On this diagram</h2>${all.filter((r) => LINE_COLOR.has(r.id)).map(row).join('')}<h2>Other routes, shown on the map</h2>${all.filter((r) => !LINE_COLOR.has(r.id)).map(row).join('')}`;
+    }
     return KINDS.flatMap((k) => {
       const rs = all.filter((r) => r.kind === k.kind);
       if (k.kind !== 'local') return [{ label: k.label, rs }];
@@ -155,7 +170,7 @@ export class Panel {
     const { id } = this.view as Extract<View, { at: 'vehicle' }>;
     const v = this.fleet.get(id)?.v;
     if (!v) return '<p class="note">This vehicle is no longer reporting a trip. It may have reached the end of the line.</p>';
-    const route = this.link({ at: 'route', id: v.route.id }, `${badge(v.route)}<span>${esc(v.route.name)}<small>Show the whole route</small></span>`);
+    const route = this.link({ at: 'route', id: v.route.id }, `${this.badge(v.route)}<span>${esc(v.route.name)}<small>Show the whole route</small></span>`);
     const head = `<p id="age" class="age"></p>${v.pattern && !v.onRoute ? '<p class="note">It’s away from its usual route, so it may be on a detour.</p>' : ''}${route}`;
     if (!v.pattern) return head;
     if (!this.updates) return head + this.waiting();
@@ -171,22 +186,37 @@ export class Panel {
   private stop(): string {
     const s = this.net.stops[(this.view as Extract<View, { at: 'stop' }>).ix];
     const routes = `<h2>Routes here</h2>${this.net.routesAt(s.routes).map((r) => this.routeRow(r, this.live())).join('')}<p class="note">Stop ID ${esc(s.id)}</p>`;
-    if (!this.updates) return this.waiting() + routes;
+    return (this.updates ? this.departures([s.ix], 10) : this.waiting()) + routes;
+  }
+
+  /** A station on the diagram stands for every stop around it that its lines use. */
+  private station(): string {
+    const st = STATIONS[(this.view as Extract<View, { at: 'station' }>).ix];
+    const stops = this.net.stops.filter((s) => metres(s.pos, st.at) < 260 && st.lines.some((r) => s.routes.has(r)));
+    const lines = `<h2>Lines here</h2>${this.net.routesAt(st.lines).map((r) => this.routeRow(r, this.live())).join('')}`;
+    const list = stops.length ? `<h2>Stops</h2>${stops.map((s) => this.stopRow(s)).join('')}` : '';
+    return (this.updates ? this.departures(stops.map((s) => s.ix), 12, st.lines) : this.waiting()) + lines + list;
+  }
+
+  private departures(stops: number[], limit: number, only?: string[]): string {
     const now = Date.now() / 1000;
     const byTrip = new Map(this.fleet.all().map((v) => [v.fix.tripId, v]));
-    const due = this.updates
+    const ids = new Map(stops.map((ix) => [this.net.stops[ix].id, ix]));
+    const seen = new Set<string>();
+    const due = this.updates!
       .filter((u) => !u.canceled)
-      .flatMap((u) => u.stops.filter((x) => x.stopId === s.id && !x.skipped && x.time > now - 30).map((x) => ({ u, time: x.time })))
+      .flatMap((u) => u.stops.filter((x) => ids.has(x.stopId) && !x.skipped && x.time > now - 30).map((x) => ({ u, time: x.time, ix: ids.get(x.stopId)! })))
       // The last stop of a trip is only useful for getting off.
-      .filter(({ u }) => { const p = this.net.patternFor(u.tripId); return !p || p.st[p.st.length - 1] !== s.ix; })
+      .filter(({ u, ix }) => { const p = this.net.patternFor(u.tripId); return (!p || p.st[p.st.length - 1] !== ix) && (!only || only.includes(p?.r ?? u.routeId)); })
       .sort((a, b) => a.time - b.time)
-      .slice(0, 10);
+      .filter(({ u }) => !seen.has(u.tripId) && seen.add(u.tripId))
+      .slice(0, limit);
     const rows = due.map(({ u, time }) => {
       const p = this.net.patternFor(u.tripId), r = this.net.routes.get(p?.r ?? u.routeId), v = byTrip.get(u.tripId);
       if (!r) return '';
-      const inner = `${badge(r)}<span>${p?.h ? `To ${esc(p.h)}` : esc(r.name)}<small>${v ? 'On its way' : 'Not started yet'}</small></span><time>${when(time, now)}</time>`;
+      const inner = `${this.badge(r)}<span>${p?.h ? `To ${esc(p.h)}` : esc(r.name)}<small>${v ? 'On its way' : 'Not started yet'}</small></span><time>${when(time, now)}</time>`;
       return this.link(v ? { at: 'vehicle', id: v.id } : { at: 'route', id: r.id }, inner, v ? 'row' : 'row idle');
     });
-    return `<h2>Leaving next</h2>${rows.join('') || '<p class="note">Nothing due here in the next few hours.</p>'}${routes}`;
+    return `<h2>Leaving next</h2>${rows.join('') || '<p class="note">Nothing due here in the next few hours.</p>'}`;
   }
 }

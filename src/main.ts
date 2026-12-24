@@ -3,6 +3,7 @@ import '@fontsource/barlow-semi-condensed/latin-600.css';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import './app.css';
 import { fetchFeed, parseTripUpdates, parseVehicles, TRIP_UPDATES, VEHICLES } from './feed';
+import { STATIONS } from './diagram';
 import { loadNetwork } from './network';
 import { motionOk, TransitMap, type Mode } from './map';
 import { Panel, type View } from './panel';
@@ -20,14 +21,20 @@ async function main() {
     if (!hit) show({ at: 'home' });
     else if ('vehicle' in hit) show({ at: 'vehicle', id: hit.vehicle });
     else if ('stop' in hit) show({ at: 'stop', ix: hit.stop });
+    else if ('station' in hit) show({ at: 'station', ix: hit.station });
     else show(hit.routes.length === 1 ? { at: 'route', id: hit.routes[0] } : { at: 'choose', routes: hit.routes }, false);
   }, (mode: Mode) => {
     document.body.dataset.mode = mode;
+    panel.lineColors = mode === 'diagram';
+    panel.render();
     for (const b of document.querySelectorAll<HTMLElement>('#modes button')) b.setAttribute('aria-pressed', String(b.dataset.mode === mode));
   });
   const panel = new Panel($('sign'), $('body'), net, fleet, show);
 
   function show(view: View, move = true) {
+    // Some things only exist on one of the views, so switch when they're opened from the other.
+    const route = view.at === 'route' ? view.id : view.at === 'vehicle' ? fleet.get(view.id)?.v.route.id : undefined;
+    if (map.mode === 'diagram' && (view.at === 'stop' || (route && !map.covers(route)))) map.setMode('map', false);
     // Whole routes read best from above; single vehicles and stops are worth seeing up close.
     if (view.at === 'route' && move && map.tilted) map.setMode('map', false);
     else if (view.at !== 'home' && map.mode === 'orbit') map.setMode('3d', false);
@@ -41,7 +48,12 @@ async function main() {
     if (view.at === 'route') {
       const main = net.mainPatterns(view.id);
       map.highlight([view.id], main.flatMap((p) => p.st.map((i) => net.stops[i])));
-      if (move) map.fit(main);
+      if (move && map.mode === 'diagram') map.fitDiagram([view.id]);
+      else if (move) map.fit(main);
+    }
+    if (view.at === 'station') {
+      map.highlight(STATIONS[view.ix].lines, [], null, null, view.ix);
+      if (move) map.goStation(view.ix);
     }
     if (view.at === 'stop') {
       const s = net.stops[view.ix];
@@ -52,12 +64,12 @@ async function main() {
       const t = fleet.get(view.id);
       if (t) {
         map.highlight([t.v.route.id], t.v.pattern?.st.slice(t.v.nextStop).map((i) => net.stops[i]) ?? [], t.v.pattern ? t.v.pattern.st[t.v.nextStop] : null, view.id);
-        map.follow(view.id, t.shown.pos, map.tilted ? 17.2 : 14.5);
+        if (map.mode !== 'diagram') map.follow(view.id, t.shown.pos, map.tilted ? 17.2 : 14.5);
       }
     }
     const hash = view.at === 'route' ? `#route=${view.id}` : view.at === 'stop' ? `#stop=${net.stops[view.ix].id}` : '';
     history.replaceState(null, '', hash || location.pathname + location.search);
-    if (view.at === 'stop' || view.at === 'vehicle') void refreshArrivals();
+    if (view.at === 'stop' || view.at === 'station' || view.at === 'vehicle') void refreshArrivals();
   }
 
   /* Live positions: every 15 s, and only while someone is looking. */
@@ -93,23 +105,22 @@ async function main() {
     panel.renderBody();
   }
 
-  if (import.meta.env.DEV) Object.assign(window, { map, fleet });
+  if (import.meta.env.DEV) Object.assign(window, { map, fleet, net });
   panel.render();
   await map.ready();
   map.highlight(null);
-  map.setMode('map', false);
+  map.setMode('diagram');
   status('Finding buses…');
   await refreshVehicles();
 
   const [key, value] = location.hash.slice(1).split('=');
   if (key === 'route' && net.routes.has(value)) show({ at: 'route', id: value });
   else if (key === 'stop' && net.stopById.has(value)) show({ at: 'stop', ix: net.stopById.get(value)!.ix });
-  else map.setMode(motionOk() ? 'orbit' : '3d');
 
   setInterval(() => {
     if (document.hidden) return;
     void refreshVehicles();
-    if (panel.view.at === 'stop' || panel.view.at === 'vehicle') void refreshArrivals();
+    if (panel.view.at === 'stop' || panel.view.at === 'station' || panel.view.at === 'vehicle') void refreshArrivals();
   }, 15_000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) void refreshVehicles(); });
   setInterval(() => panel.tick(), 1000);
@@ -132,11 +143,12 @@ async function main() {
   $('modes').addEventListener('click', (e) => {
     const mode = (e.target as HTMLElement).closest('button')?.dataset.mode as Mode | undefined;
     if (!mode) return;
-    if (mode === 'orbit' && panel.view.at !== 'home') show({ at: 'home' });
+    if ((mode === 'orbit' || mode === 'diagram' || panel.view.at === 'station') && panel.view.at !== 'home') show({ at: 'home' });
     map.setMode(mode);
   });
   $('locate').addEventListener('click', () => {
     if (map.mode === 'orbit') map.setMode('3d', false);
+    if (map.mode === 'diagram') map.setMode('map', false); // the diagram isn't to scale
     navigator.geolocation.getCurrentPosition(
       (p) => map.go([p.coords.longitude, p.coords.latitude], 15.5),
       () => { status('Location is off for this site. Turn it on in your browser to use Near me.'); setTimeout(() => status(''), 6000); },
