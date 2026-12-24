@@ -7,12 +7,12 @@ export interface Pattern { r: string; d: number; h: string; s: number; st: numbe
 
 /** Drawing order runs bottom to top, so rail and Rapid sit above everything else. */
 export const KINDS: { kind: Kind; label: string; color: string }[] = [
-  { kind: 'rail', label: 'Rail', color: '#d3203a' },
-  { kind: 'rapid', label: 'Rapid', color: '#6b2fbf' },
-  { kind: 'local', label: 'Local', color: '#2460b8' },
-  { kind: 'express', label: 'Express', color: '#0b7a70' },
-  { kind: 'campus', label: 'UT shuttles', color: '#b45309' },
-  { kind: 'night', label: 'Night Owl', color: '#4b4a6b' },
+  { kind: 'rail', label: 'Rail', color: '#d93025' },
+  { kind: 'rapid', label: 'Rapid', color: '#8430ce' },
+  { kind: 'local', label: 'Local', color: '#1967d2' },
+  { kind: 'express', label: 'Express', color: '#00796b' },
+  { kind: 'campus', label: 'UT shuttles', color: '#c26401' },
+  { kind: 'night', label: 'Night Owl', color: '#5f6368' },
 ];
 export const COLOR = Object.fromEntries(KINDS.map((k) => [k.kind, k.color])) as Record<Kind, string>;
 

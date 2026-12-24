@@ -5,6 +5,14 @@ const KY = 110850;
 
 export const metres = (a: LngLat, b: LngLat) => Math.hypot((b[0] - a[0]) * KX, (b[1] - a[1]) * KY);
 
+/** Move a point some metres along a compass bearing. */
+export function offset([lon, lat]: LngLat, bearing: number, m: number): LngLat {
+  const t = (bearing * Math.PI) / 180;
+  return [lon + (Math.sin(t) * m) / KX, lat + (Math.cos(t) * m) / KY];
+}
+
+export const heading = (a: LngLat, b: LngLat) => (Math.atan2((b[0] - a[0]) * KX, (b[1] - a[1]) * KY) * 180) / Math.PI;
+
 /** Undo the delta encoding written by scripts/build_data.py. */
 export function decode(d: number[]): LngLat[] {
   const out: LngLat[] = [];
@@ -41,8 +49,15 @@ export class Path {
     const t = span ? (d - this.cum[lo]) / span : 0;
     return {
       pos: [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t],
-      bearing: (Math.atan2((b[0] - a[0]) * KX, (b[1] - a[1]) * KY) * 180) / Math.PI,
+      bearing: heading(a, b),
     };
+  }
+
+  /** Like at(), but carries on in a straight line past either end. */
+  beyond(dist: number): LngLat {
+    const over = dist < 0 ? dist : Math.max(0, dist - this.length);
+    const { pos, bearing } = this.at(dist);
+    return over ? offset(pos, bearing, over) : pos;
   }
 
   /**

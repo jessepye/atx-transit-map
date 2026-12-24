@@ -5,7 +5,7 @@ const PORTAL = 'https://data.texas.gov/api/views';
 export const VEHICLES = 'eiei-9rpf';
 export const TRIP_UPDATES = 'rmk2-acnw';
 
-export interface VehicleFix { id: string; tripId?: string; routeId?: string; stopSeq?: number; stopId?: string; pos: LngLat; bearing?: number; time: number }
+export interface VehicleFix { id: string; tripId?: string; routeId?: string; stopSeq?: number; stopId?: string; pos: LngLat; bearing?: number; speed?: number; time: number }
 export interface TripUpdate { tripId: string; routeId: string; canceled: boolean; stops: { stopId: string; time: number; skipped: boolean }[] }
 
 /**
@@ -77,6 +77,7 @@ export function parseVehicles(buf: Uint8Array): { time: number; vehicles: Vehicl
           if (f === 1) o.pos[1] = q.readFloat();
           else if (f === 2) o.pos[0] = q.readFloat();
           else if (f === 3) o.bearing = q.readFloat();
+          else if (f === 5) o.speed = q.readFloat();
         }, null);
       } else if (t === 3) o.stopSeq = p.readVarint();
       else if (t === 5) o.time = p.readVarint();

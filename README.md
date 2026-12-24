@@ -25,7 +25,11 @@ There is no server. GitHub Pages hosts everything except the live data, which th
 | Arrival times | Same, but only while a stop or vehicle is open (~430 KB each) | Every 30 s |
 | Base map | OpenFreeMap tiles, styled in `src/style.ts` | |
 
+The site opens in **Orbit**, a slow 3D circle around downtown (still 3D if the device asks for reduced motion). **3D** is the same scene under your control, and **Map** is flat.
+
 `src/vehicles.ts` does the animation. Vehicles report about every 18 s, so each one glides along its route line to its latest reported position. The map therefore runs about one update behind, but never invents a place a bus hasn't been.
+
+The 3D vehicles are built in code in `src/models.ts` and drawn by three.js inside the map (`src/scene.ts`). The flat map uses drawn icons instead (`src/icons.ts`), with the route number on the side of each bus or train. The models are drawn larger than life so you can find them. `src/trails.ts` draws the light trails: length and strength follow real speed, and a stopped vehicle has none.
 
 ### Things to know
 

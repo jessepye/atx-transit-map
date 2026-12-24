@@ -4,7 +4,7 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import './app.css';
 import { fetchFeed, parseTripUpdates, parseVehicles, TRIP_UPDATES, VEHICLES } from './feed';
 import { loadNetwork } from './network';
-import { motionOk, TransitMap } from './map';
+import { motionOk, TransitMap, type Mode } from './map';
 import { Panel, type View } from './panel';
 import { Fleet } from './vehicles';
 
@@ -21,11 +21,16 @@ async function main() {
     else if ('vehicle' in hit) show({ at: 'vehicle', id: hit.vehicle });
     else if ('stop' in hit) show({ at: 'stop', ix: hit.stop });
     else show(hit.routes.length === 1 ? { at: 'route', id: hit.routes[0] } : { at: 'choose', routes: hit.routes }, false);
+  }, (mode: Mode) => {
+    document.body.dataset.mode = mode;
+    for (const b of document.querySelectorAll<HTMLElement>('#modes button')) b.setAttribute('aria-pressed', String(b.dataset.mode === mode));
   });
   const panel = new Panel($('sign'), $('body'), net, fleet, show);
 
   function show(view: View, move = true) {
-    const before = panel.view.at;
+    // Whole routes read best from above; single vehicles and stops are worth seeing up close.
+    if (view.at === 'route' && move && map.tilted) map.setMode('map', false);
+    else if (view.at !== 'home' && map.mode === 'orbit') map.setMode('3d', false);
     panel.view = view;
     document.body.classList.remove('searching');
     if (view.at !== 'home') (document.activeElement as HTMLElement | null)?.blur();
@@ -47,7 +52,7 @@ async function main() {
       const t = fleet.get(view.id);
       if (t) {
         map.highlight([t.v.route.id], t.v.pattern?.st.slice(t.v.nextStop).map((i) => net.stops[i]) ?? [], t.v.pattern ? t.v.pattern.st[t.v.nextStop] : null, view.id);
-        if (move && before !== 'home') map.go(t.shown.pos, 14);
+        map.follow(view.id, t.shown.pos, map.tilted ? 17.2 : 14.5);
       }
     }
     const hash = view.at === 'route' ? `#route=${view.id}` : view.at === 'stop' ? `#stop=${net.stops[view.ix].id}` : '';
@@ -88,15 +93,18 @@ async function main() {
     panel.renderBody();
   }
 
+  if (import.meta.env.DEV) Object.assign(window, { map, fleet });
   panel.render();
   await map.ready();
   map.highlight(null);
+  map.setMode('map', false);
   status('Finding buses…');
   await refreshVehicles();
 
   const [key, value] = location.hash.slice(1).split('=');
   if (key === 'route' && net.routes.has(value)) show({ at: 'route', id: value });
   else if (key === 'stop' && net.stopById.has(value)) show({ at: 'stop', ix: net.stopById.get(value)!.ix });
+  else map.setMode(motionOk() ? 'orbit' : '3d');
 
   setInterval(() => {
     if (document.hidden) return;
@@ -106,9 +114,13 @@ async function main() {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) void refreshVehicles(); });
   setInterval(() => panel.tick(), 1000);
 
+  // On phones the credits cover the map, so fold them behind the (i) after a moment.
+  if (innerWidth <= 720) setTimeout(() => document.querySelector('.maplibregl-ctrl-attrib')?.classList.remove('maplibregl-compact-show'), 6000);
+
   let last = 0;
   const every = motionOk() ? 50 : 1000;
   const frame = (now: number) => {
+    map.turn(now);
     if (now - last >= every) {
       last = now;
       map.draw(fleet, now);
@@ -117,11 +129,14 @@ async function main() {
   };
   requestAnimationFrame(frame);
 
-  $('tilt').addEventListener('click', () => {
-    map.setTilt(!map.tilted);
-    $('tilt').setAttribute('aria-pressed', String(map.tilted));
+  $('modes').addEventListener('click', (e) => {
+    const mode = (e.target as HTMLElement).closest('button')?.dataset.mode as Mode | undefined;
+    if (!mode) return;
+    if (mode === 'orbit' && panel.view.at !== 'home') show({ at: 'home' });
+    map.setMode(mode);
   });
   $('locate').addEventListener('click', () => {
+    if (map.mode === 'orbit') map.setMode('3d', false);
     navigator.geolocation.getCurrentPosition(
       (p) => map.go([p.coords.longitude, p.coords.latitude], 15.5),
       () => { status('Location is off for this site. Turn it on in your browser to use Near me.'); setTimeout(() => status(''), 6000); },

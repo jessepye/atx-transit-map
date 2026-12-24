@@ -1,35 +1,72 @@
-import { Map as MapGL, AttributionControl, GeoJSONSource, LngLatBounds, setWorkerUrl, type ExpressionSpecification } from 'maplibre-gl';
+import { Map as MapGL, AttributionControl, GeoJSONSource, LngLatBounds, MercatorCoordinate, setWorkerUrl, type CustomLayerInterface, type ExpressionSpecification } from 'maplibre-gl';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import type { Feature, FeatureCollection } from 'geojson';
-import { baseStyle, buildings3d, labelLayers } from './style';
+import { Matrix4 } from 'three';
+import { baseStyle, buildings3d, labelLayers, sky } from './style';
 import { COLOR, KINDS, type Network, type Pattern, type Route, type Stop } from './network';
 import { STALE_S, type Fleet, type Vehicle } from './vehicles';
-import type { LngLat } from './geo';
+import { heading, metres, offset, type LngLat } from './geo';
+import { ICON_RATIO, pointer, vehicleIcon } from './icons';
+import { TRAINSETS } from './models';
+import { Trails, type Trail } from './trails';
+import { VehicleScene, type Placement } from './scene';
 
 setWorkerUrl(workerUrl);
+
+/** Map is flat and north-up. 3D is tilted. Orbit is 3D, circling downtown by itself. */
+export type Mode = 'map' | '3d' | 'orbit';
+
+const DOWNTOWN: LngLat = [-97.7427, 30.2681]; // Congress Avenue around 6th
+const ORIGIN = MercatorCoordinate.fromLngLat(DOWNTOWN);
+const UNIT = ORIGIN.meterInMercatorCoordinateUnits();
+const SHOW_VEHICLES = 10.4; // zoomed out past this, a dot is all there's room for
+const LAP_S = 240; // one full circle, in seconds
 
 export type Hit = { vehicle: string } | { stop: number } | { routes: string[] } | null;
 
 const kindColor = ['match', ['get', 'kind'], ...KINDS.flatMap((k) => [k.kind, k.color]), '#666'] as unknown as ExpressionSpecification;
 /** Solid pale versions for faded lines: see-through ones build up where routes overlap. */
-const paleColor = ['match', ['get', 'kind'], 'rail', '#e3bccd', 'rapid', '#cdbde6', 'local', '#bfcae4', 'express', '#b9d2d7', 'campus', '#dcc9c8', '#c7c1d2'] as unknown as ExpressionSpecification;
+const paleColor = ['match', ['get', 'kind'], 'rail', '#f3cfcc', 'rapid', '#dfcdf0', 'local', '#c6d8f1', 'express', '#c0dcd9', 'campus', '#eddac7', '#d5d7d9'] as unknown as ExpressionSpecification;
 const fc = (features: Feature[]): FeatureCollection => ({ type: 'FeatureCollection', features });
 
 export class TransitMap {
   readonly gl: MapGL;
   private focus: string[] | null = null;
   private selected: string | null = null;
-  tilted = false;
+  mode: Mode = 'map';
+  private readonly scene: VehicleScene;
+  private readonly signs = new Map<string, number>();
+  private shown: { id: string; pos: LngLat; dim: boolean }[] = [];
+  private turnedAt = 0;
+  private orbitFrom = 0;
+  private following: string | null = null;
+  private followFrom = 0;
 
-  constructor(el: HTMLElement, private readonly net: Network, private readonly onPick: (hit: Hit) => void) {
-    this.gl = new MapGL({ container: el, style: baseStyle, center: [-97.735, 30.285], zoom: 11.6, minZoom: 9, maxZoom: 18, maxPitch: 65, attributionControl: false });
+  get tilted() {
+    return this.mode !== 'map';
+  }
+
+  constructor(el: HTMLElement, private readonly net: Network, private readonly onPick: (hit: Hit) => void, private readonly onMode: (m: Mode) => void) {
+    this.gl = new MapGL({ container: el, style: baseStyle, center: [-97.735, 30.285], zoom: 11.6, minZoom: 9, maxZoom: 20, maxPitch: 80, attributionControl: false, canvasContextAttributes: { antialias: true } });
     this.gl.addControl(new AttributionControl({ compact: true, customAttribution: 'Transit data: Texas Open Data Portal. Not an official transit agency map.' }), 'bottom-right');
-    this.gl.touchZoomRotate.enable();
+    const text: [string, string][] = [];
+    for (const p of net.patterns) {
+      const r = net.routes.get(p.r)!, key = `${p.r}|${p.h}`;
+      if (!this.signs.has(key)) this.signs.set(key, text.push([r.short, p.h || r.name]) - 1);
+    }
+    for (const r of net.routes.values()) this.signs.set(r.id, text.push([r.short, r.name]) - 1);
+    this.scene = new VehicleScene(text);
   }
 
   async ready() {
     if (!this.gl.isStyleLoaded()) await new Promise<void>((ok) => this.gl.once('style.load', () => ok()));
     this.addLayers();
+    this.gl.setSky(sky);
+    // Any grab of the map means "let me drive".
+    for (const type of ['mousedown', 'touchstart', 'wheel'] as const) this.gl.on(type, () => {
+      this.following = null;
+      if (this.mode === 'orbit') this.setMode('3d', false);
+    });
     this.gl.on('click', (e) => this.onPick(this.hit(e.point.x, e.point.y)));
     this.gl.on('mousemove', (e) => {
       this.gl.getCanvas().style.cursor = this.hit(e.point.x, e.point.y) ? 'pointer' : '';
@@ -46,7 +83,6 @@ export class TransitMap {
     gl.addSource('stops', { type: 'geojson', data: fc(net.stops.map((s) => ({ type: 'Feature', properties: { ix: s.ix }, geometry: { type: 'Point', coordinates: s.pos } }))) });
     gl.addSource('focus-stops', { type: 'geojson', data: fc([]) });
     gl.addSource('vehicles', { type: 'geojson', data: fc([]) });
-    gl.addSource('boxes', { type: 'geojson', data: fc([]) });
 
     const width = (scale: number, extra = 0): any => ['interpolate', ['linear'], ['zoom'],
       10, ['+', extra, ['*', scale, ['match', ['get', 'kind'], ['rail', 'rapid'], 2.4, 'local', 1.1, 0.8]]],
@@ -56,23 +92,29 @@ export class TransitMap {
     gl.addLayer({ id: 'route', type: 'line', source: 'routes', layout: line, paint: { 'line-color': kindColor, 'line-width': width(1) } });
     gl.addLayer({ id: 'route-focus-casing', type: 'line', source: 'routes', filter: ['boolean', false], layout: line, paint: { 'line-color': '#fff', 'line-width': width(1.5, 3.5) } });
     gl.addLayer({ id: 'route-focus', type: 'line', source: 'routes', filter: ['boolean', false], layout: line, paint: { 'line-color': kindColor, 'line-width': width(1.5, 1) } });
+    gl.addLayer(this.vehicleLayer());
     gl.addLayer(buildings3d);
-    gl.addLayer({ id: 'stop', type: 'circle', source: 'stops', minzoom: 13.5, paint: { 'circle-radius': ['interpolate', ['linear'], ['zoom'], 13.5, 2, 17, 6], 'circle-color': '#fff', 'circle-stroke-color': '#4a3b61', 'circle-stroke-width': 1.4 } });
-    gl.addLayer({ id: 'focus-stop', type: 'circle', source: 'focus-stops', minzoom: 11, paint: { 'circle-radius': ['interpolate', ['linear'], ['zoom'], 11, ['case', ['get', 'big'], 6, 1.8], 15, ['case', ['get', 'big'], 9, 5]], 'circle-color': ['case', ['get', 'big'], '#ffb938', '#fff'], 'circle-stroke-color': '#2b1a40', 'circle-stroke-width': 1.6 } });
+    gl.addLayer({ id: 'stop', type: 'circle', source: 'stops', minzoom: 13.5, paint: { 'circle-radius': ['interpolate', ['linear'], ['zoom'], 13.5, 2, 17, 6], 'circle-color': '#fff', 'circle-stroke-color': '#5f6368', 'circle-stroke-width': 1.4 } });
+    gl.addLayer({ id: 'focus-stop', type: 'circle', source: 'focus-stops', minzoom: 11, paint: { 'circle-radius': ['interpolate', ['linear'], ['zoom'], 11, ['case', ['get', 'big'], 6, 1.8], 15, ['case', ['get', 'big'], 9, 5]], 'circle-color': ['case', ['get', 'big'], '#ffb938', '#fff'], 'circle-stroke-color': '#202124', 'circle-stroke-width': 1.6 } });
     for (const l of labelLayers) gl.addLayer(l);
 
-    gl.addLayer({ id: 'box', type: 'fill-extrusion', source: 'boxes', layout: { visibility: 'none' }, paint: { 'fill-extrusion-color': ['case', ['get', 'sel'], '#ffb938', kindColor], 'fill-extrusion-height': ['get', 'h'], 'fill-extrusion-vertical-gradient': true } });
-    const fade: any = ['case', ['get', 'dim'], 0.15, ['get', 'stale'], 0.45, 1];
-    gl.addLayer({ id: 'dot', type: 'circle', source: 'vehicles', maxzoom: 11.4, filter: ['!', ['get', 'hot']], paint: { 'circle-radius': ['case', ['get', 'sel'], 8, 4.5], 'circle-color': kindColor, 'circle-stroke-color': '#fff', 'circle-stroke-width': 1.5, 'circle-opacity': fade, 'circle-stroke-opacity': fade } });
-    gl.addLayer({ id: 'arrow', type: 'symbol', source: 'vehicles', minzoom: 12.5, layout: { 'icon-image': ['concat', 'arrow-', ['get', 'kind']], 'icon-rotate': ['get', 'bearing'], 'icon-rotation-alignment': 'map', 'icon-allow-overlap': true, 'icon-ignore-placement': true, 'icon-offset': [0, -21] }, paint: { 'icon-opacity': fade } });
-    gl.addLayer({ id: 'pill', type: 'symbol', source: 'vehicles', minzoom: 11.4, layout: { 'icon-image': ['concat', ['case', ['get', 'sel'], 'sel-', 'pill-'], ['get', 'r']], 'icon-size': ['interpolate', ['linear'], ['zoom'], 11.4, 0.72, 13.5, 1], 'icon-allow-overlap': true, 'icon-ignore-placement': true, 'symbol-sort-key': ['get', 'order'] }, paint: { 'icon-opacity': fade } });
-    gl.addLayer({ id: 'pill-far', type: 'symbol', source: 'vehicles', maxzoom: 11.4, filter: ['get', 'hot'], layout: { 'icon-image': ['concat', ['case', ['get', 'sel'], 'sel-', 'pill-'], ['get', 'r']], 'icon-size': 0.8, 'icon-allow-overlap': true, 'icon-ignore-placement': true, 'symbol-sort-key': ['get', 'order'] }, paint: { 'icon-opacity': fade } });
+    const fade: any = ['case', ['get', 'dim'], 0, ['get', 'stale'], 0.45, 1];
+    gl.addLayer({ id: 'dot', type: 'circle', source: 'vehicles', maxzoom: SHOW_VEHICLES, paint: { 'circle-radius': ['case', ['get', 'sel'], 8, 4.5], 'circle-color': kindColor, 'circle-stroke-color': '#fff', 'circle-stroke-width': 1.5, 'circle-opacity': fade, 'circle-stroke-opacity': fade } });
+    // In 3D the number floats over the model. On the flat map the icon is the vehicle.
+    gl.addLayer({ id: 'pill', type: 'symbol', source: 'vehicles', minzoom: SHOW_VEHICLES, layout: { visibility: 'none', 'icon-image': ['concat', ['case', ['get', 'sel'], 'sel-', 'pill-'], ['get', 'r']], 'icon-offset': [0, -44], 'icon-allow-overlap': true, 'icon-ignore-placement': true, 'symbol-sort-key': ['get', 'order'] }, paint: { 'icon-opacity': fade } });
+    const grow: any = ['interpolate', ['linear'], ['zoom'], SHOW_VEHICLES, 0.55, 12, 0.8, 14, 1.05, 17, 1.3];
+    gl.addLayer({ id: 'pointer', type: 'symbol', source: 'vehicles', minzoom: 11.8, layout: { 'icon-image': ['concat', 'pointer-', ['get', 'kind']], 'icon-size': grow, 'icon-rotate': ['get', 'bearing'], 'icon-rotation-alignment': 'map', 'icon-offset': ['match', ['get', 'kind'], ['rail', 'rapid'], ['literal', [0, -34]], ['literal', [0, -29]]], 'icon-allow-overlap': true, 'icon-ignore-placement': true }, paint: { 'icon-opacity': fade } });
+    gl.addLayer({ id: 'icon', type: 'symbol', source: 'vehicles', minzoom: SHOW_VEHICLES, layout: { 'icon-image': ['concat', 'icon-', ['get', 'face'], ['case', ['get', 'sel'], '-sel-', '-'], ['get', 'r']], 'icon-size': grow, 'icon-allow-overlap': true, 'icon-ignore-placement': true, 'symbol-sort-key': ['get', 'order'] }, paint: { 'icon-opacity': fade } });
 
+    for (const k of KINDS) gl.addImage(`pointer-${k.kind}`, pointer(k.color), { pixelRatio: ICON_RATIO });
     for (const r of net.routes.values()) {
+      for (const face of ['left', 'right'] as const) {
+        gl.addImage(`icon-${face}-${r.id}`, vehicleIcon(r.short, r.kind, COLOR[r.kind], face, false), { pixelRatio: ICON_RATIO });
+        gl.addImage(`icon-${face}-sel-${r.id}`, vehicleIcon(r.short, r.kind, COLOR[r.kind], face, true), { pixelRatio: ICON_RATIO });
+      }
       gl.addImage(`pill-${r.id}`, pill(r.short, COLOR[r.kind], '#fff'), { pixelRatio: 2 });
-      gl.addImage(`sel-${r.id}`, pill(r.short, '#2b1a40', '#ffb938'), { pixelRatio: 2 });
+      gl.addImage(`sel-${r.id}`, pill(r.short, '#202124', '#ffb938'), { pixelRatio: 2 });
     }
-    for (const k of KINDS) gl.addImage(`arrow-${k.kind}`, arrow(k.color), { pixelRatio: 2 });
   }
 
   /** Fingers and pointers are imprecise, so look around the tap: vehicles win, then stops, then lines. */
@@ -83,7 +125,12 @@ export class TransitMap {
       const off = (f: any) => { const p = this.gl.project(f.geometry.coordinates); return Math.hypot(p.x - x, p.y - y); };
       return seen.sort((a, b) => off(a) - off(b));
     };
-    const usable = near(['dot', 'pill', 'pill-far'], 12).filter((f) => !f.properties.dim);
+    if (this.gl.getZoom() > SHOW_VEHICLES) {
+      // The vehicle itself is a target, not only its label.
+      const [best] = this.shown.filter((s) => !s.dim).map((s) => { const p = this.gl.project(s.pos); return { id: s.id, off: Math.hypot(p.x - x, p.y - y) }; }).sort((a, b) => a.off - b.off);
+      if (best && best.off < (this.tilted ? 26 : 18)) return { vehicle: best.id };
+    }
+    const usable = near(['dot', this.tilted ? 'pill' : 'icon'], 6).filter((f) => !f.properties.dim);
     if (usable.length) return { vehicle: String(usable[0].properties.id) };
     const [stop] = near(['focus-stop', 'stop'], 9);
     if (stop) return { stop: Number(stop.properties.ix) };
@@ -91,48 +138,132 @@ export class TransitMap {
     return lines.size ? { routes: [...lines] } : null;
   }
 
+  private vehicleLayer(): CustomLayerInterface {
+    const toWorld = new Matrix4().makeTranslation(ORIGIN.x, ORIGIN.y, 0).scale({ x: UNIT, y: -UNIT, z: UNIT } as any);
+    return {
+      id: 'vehicle-3d', type: 'custom', renderingMode: '3d',
+      onAdd: (map, gl) => this.scene.init(map.getCanvas(), gl as WebGL2RenderingContext),
+      render: (_gl, args) => {
+        const toClip = new Matrix4().fromArray(args.defaultProjectionData.mainMatrix as unknown as number[]).multiply(toWorld);
+        this.scene.render(toClip);
+      },
+    };
+  }
+
   draw(fleet: Fleet, now: number) {
-    const wall = Date.now() / 1000;
-    const metresPerPx = (156543 * Math.cos(0.528)) / 2 ** this.gl.getZoom() / 2;
-    const points: Feature[] = [], boxes: Feature[] = [];
-    for (const { v, pos, bearing } of fleet.frame(now)) {
+    const wall = Date.now() / 1000, zoom = this.gl.getZoom();
+    const metresPerPx = (156543 * Math.cos(0.528)) / 2 ** zoom / 2;
+    // At real size a bus is a few pixels long until you're very close, so scale it up to stay
+    // legible, easing back toward true size as you zoom in.
+    const scale = Math.max(1.5, (74 * metresPerPx) / 12.2);
+    const c = this.gl.getCenter(), middle: LngLat = [c.lng, c.lat];
+    const points: Feature[] = [], models: Placement[] = [], trails: Trail[] = [];
+    const local = (p: LngLat): [number, number] => { const m = MercatorCoordinate.fromLngLat(p); return [(m.x - ORIGIN.x) / UNIT, -(m.y - ORIGIN.y) / UNIT]; };
+    this.shown = [];
+    for (const { v, pos: centre, bearing, path, along, motion = 0 } of fleet.frame(now)) {
+      const { kind } = v.route;
       const dim = this.focus !== null && !this.focus.includes(v.route.id);
-      const properties = { id: v.id, r: v.route.id, kind: v.route.kind, bearing, dim, hot: this.focus !== null && !dim, sel: v.id === this.selected, stale: wall - v.fix.time > STALE_S, order: v.id === this.selected ? 9 : v.route.kind === 'rail' ? 2 : v.route.kind === 'rapid' ? 1 : 0 };
-      points.push({ type: 'Feature', properties, geometry: { type: 'Point', coordinates: pos } });
-      if (this.tilted && !dim) boxes.push(box(pos, bearing, Math.max(13, metresPerPx * 34) * (v.route.kind === 'rail' ? 1.8 : 1), Math.max(4, metresPerPx * 13), properties));
+      const selected = v.id === this.selected, stale = wall - v.fix.time > STALE_S;
+      // Keep to the right, so buses going opposite ways don't drive through each other.
+      const lane = this.tilted && kind !== 'rail' ? 1.6 * scale : 0;
+      const pos = lane ? offset(centre, bearing + 90, lane) : centre;
+      // Tilted, the view runs to the horizon. Leave out what's too far away to read.
+      if (this.tilted && !selected && zoom > 13 && metres(pos, middle) > 1700 * metresPerPx) continue;
+      this.shown.push({ id: v.id, pos, dim });
+      points.push({ type: 'Feature', properties: { id: v.id, r: v.route.id, kind, bearing, face: Math.sin((bearing * Math.PI) / 180) < -0.02 ? 'left' : 'right', dim, sel: selected, stale, order: selected ? 9 : kind === 'rail' ? 2 : kind === 'rapid' ? 1 : 0 }, geometry: { type: 'Point', coordinates: pos } });
+      const set = TRAINSETS[kind === 'rail' ? 'rail' : kind === 'rapid' ? 'artic' : 'bus'];
+      const size = kind === 'rail' ? scale * 0.75 : scale; // trains are three times longer already
+      const at = (d: number) => (path ? path.beyond(along! + d) : offset(centre, bearing, d));
+      if (!dim && motion > 0.03) {
+        const tail = (this.tilted ? 230 : zoom < 12 ? 55 : 115) * metresPerPx * motion;
+        const start = this.tilted ? set.joints.at(-1)! * size * 0.85 : 0; // in 3D, from the back bumper
+        const trail: [number, number][] = [];
+        for (let i = 0; i < Trails.STEPS; i++) {
+          const p = at(start - tail * (1 - i / (Trails.STEPS - 1)));
+          trail.push(local(lane ? offset(p, bearing + 90, lane) : p));
+        }
+        trails.push({ points: trail, color: COLOR[kind], half: this.tilted ? 2.9 * size : (zoom < 12 ? 7 : 13) * metresPerPx, strength: Math.min(1, motion * 1.6) });
+      }
+      if (!this.tilted || dim || zoom < 12) continue;
+      const sign = this.signs.get(`${v.route.id}|${v.pattern?.h}`) ?? this.signs.get(v.route.id)!;
+      const joints = set.joints.map((j) => {
+        const [a, p, b] = [j - 5, j, j + 5].map((d) => at(d * size));
+        return lane ? offset(p, heading(a, b) + 90, lane) : p;
+      });
+      set.sections.forEach((part, i) => {
+        const [front, back] = [joints[i], joints[i + 1]];
+        const [x, y] = local([(front[0] + back[0]) / 2, (front[1] + back[1]) / 2]);
+        models.push({ model: part.model, x, y, heading: heading(back, front) + (part.turned ? 180 : 0), color: COLOR[kind], scale: size, sign, selected, stale });
+      });
     }
     (this.gl.getSource('vehicles') as GeoJSONSource | undefined)?.setData(fc(points));
-    if (this.tilted) (this.gl.getSource('boxes') as GeoJSONSource | undefined)?.setData(fc(boxes));
+    this.scene.setTrails(trails, motionOk() ? now / 1000 : 0, this.tilted ? 0.4 : 0.92, this.tilted);
+    if (this.tilted) this.scene.place(models);
+    const lead = this.following && this.shown.find((s) => s.id === this.following);
+    if (lead && now > this.followFrom) this.gl.setCenter(lead.pos);
+    this.gl.triggerRepaint();
+  }
+
+  /** Advance the orbit. Called every animation frame. */
+  turn(now: number) {
+    const dt = Math.min(100, now - this.turnedAt);
+    this.turnedAt = now;
+    if (this.mode === 'orbit' && now > this.orbitFrom) this.gl.setBearing(this.gl.getBearing() + (dt / 1000) * (360 / LAP_S));
   }
 
   /** Fade everything except these routes. Null shows the whole network. */
   highlight(routeIds: string[] | null, stops: Stop[] = [], bigStop: number | null = null, vehicle: string | null = null) {
     this.focus = routeIds;
     this.selected = vehicle;
+    this.following = null;
     const filter: any = routeIds ? ['in', ['get', 'r'], ['literal', routeIds]] : ['boolean', false];
     this.gl.setFilter('route-focus', filter);
     this.gl.setFilter('route-focus-casing', filter);
     this.gl.setPaintProperty('route', 'line-color', routeIds ? paleColor : kindColor);
+    this.gl.setPaintProperty('building-3d', 'fill-extrusion-opacity', routeIds ? 0.35 : 0.7);
     this.gl.setPaintProperty('route-casing', 'line-opacity', routeIds ? 0 : 0.7);
     (this.gl.getSource('focus-stops') as GeoJSONSource).setData(fc(stops.map((s) => ({ type: 'Feature', properties: { ix: s.ix, big: s.ix === bigStop }, geometry: { type: 'Point', coordinates: s.pos } }))));
   }
 
-  setTilt(on: boolean) {
-    this.tilted = on;
-    for (const id of ['building-3d', 'box']) this.gl.setLayoutProperty(id, 'visibility', on ? 'visible' : 'none');
-    this.gl.setLayoutProperty('arrow', 'visibility', on ? 'none' : 'visible');
-    this.gl.setLayoutProperty('pill', 'icon-offset', on ? [0, -26] : [0, 0]);
-    this.gl.easeTo({ pitch: on ? 58 : 0, bearing: on ? -18 : 0, zoom: on ? Math.max(this.gl.getZoom(), 14.2) : this.gl.getZoom(), duration: motionOk() ? 900 : 0 });
+  setMode(mode: Mode, move = true) {
+    this.mode = mode;
+    const on = this.tilted, { gl } = this;
+    gl.setLayoutProperty('pill', 'visibility', on ? 'visible' : 'none');
+    for (const id of ['icon', 'pointer']) gl.setLayoutProperty(id, 'visibility', on ? 'none' : 'visible');
+    gl.setLayoutProperty('building-3d', 'visibility', on ? 'visible' : 'none');
+    gl.setLayoutProperty('building', 'visibility', on ? 'none' : 'visible');
+    // Orbit is for looking, so drop the small print.
+    for (const id of ['stop', 'road-name']) gl.setLayoutProperty(id, 'visibility', mode === 'orbit' ? 'none' : 'visible');
+    if (mode === 'orbit') this.following = null;
+    this.followFrom = performance.now() + 1450;
+    this.onMode(mode);
+    if (!move) {
+      gl.stop();
+      return;
+    }
+    const none = { top: 0, right: 0, bottom: 0, left: 0 };
+    const duration = motionOk() ? 1400 : 0;
+    this.orbitFrom = performance.now() + duration + 50; // let the camera arrive before it turns
+    if (mode === 'orbit') gl.easeTo({ center: DOWNTOWN, zoom: innerWidth <= 720 ? 15 : 15.5, pitch: 71, bearing: gl.getBearing() || -20, padding: none, duration });
+    else if (mode === '3d') gl.easeTo({ pitch: 58, bearing: gl.getBearing() || -18, zoom: Math.max(gl.getZoom(), 14.6), duration });
+    else gl.easeTo({ pitch: 0, bearing: 0, zoom: Math.min(gl.getZoom(), 14), duration });
   }
 
   fit(patterns: Pattern[]) {
     const b = new LngLatBounds();
     for (const p of patterns) for (const c of this.net.paths[p.s].line) b.extend(c);
-    if (!b.isEmpty()) this.gl.fitBounds(b, { padding: this.padding(40), maxZoom: 14, duration: motionOk() ? 800 : 0 });
+    if (!b.isEmpty()) this.gl.fitBounds(b, { pitch: 0, bearing: 0, padding: this.padding(40), maxZoom: 14, duration: motionOk() ? 800 : 0 });
   }
 
   go(pos: LngLat, zoom = 15) {
     this.gl.easeTo({ center: pos, zoom: Math.max(this.gl.getZoom(), zoom), padding: this.padding(0), duration: motionOk() ? 700 : 0 });
+  }
+
+  /** Go to a vehicle and stay with it until the map is grabbed or something else is chosen. */
+  follow(id: string, pos: LngLat, zoom: number) {
+    this.go(pos, zoom);
+    this.following = id;
+    this.followFrom = performance.now() + (motionOk() ? 750 : 0);
   }
 
   /** Keep whatever we're showing clear of the panel. */
@@ -143,13 +274,6 @@ export class TransitMap {
 
 export const motionOk = () => !matchMedia('(prefers-reduced-motion: reduce)').matches;
 export type { Vehicle };
-
-function box([lon, lat]: LngLat, bearing: number, length: number, width: number, properties: Record<string, unknown>): Feature {
-  const t = (bearing * Math.PI) / 180, s = Math.sin(t), c = Math.cos(t);
-  const at = (f: number, r: number) => [lon + (f * s + r * c) / 96140, lat + (f * c - r * s) / 110850];
-  const L = length / 2, W = width / 2;
-  return { type: 'Feature', properties: { ...properties, h: width * 1.1 }, geometry: { type: 'Polygon', coordinates: [[at(L, W), at(L, -W), at(-L, -W), at(-L, W), at(L, W)]] } };
-}
 
 const FONT = '600 27px "Barlow Semi Condensed", sans-serif';
 
@@ -172,22 +296,4 @@ function pill(text: string, bg: string, fg: string): ImageData {
   c.textBaseline = 'middle';
   c.fillText(text, w / 2, h / 2 + 1.5);
   return c.getImageData(0, 0, w, h);
-}
-
-function arrow(color: string): ImageData {
-  const c = document.createElement('canvas').getContext('2d', { willReadFrequently: true })!;
-  c.canvas.width = 26;
-  c.canvas.height = 20;
-  c.beginPath();
-  c.moveTo(13, 3);
-  c.lineTo(22, 16);
-  c.lineTo(4, 16);
-  c.closePath();
-  c.lineJoin = 'round';
-  c.lineWidth = 5;
-  c.strokeStyle = '#fff';
-  c.stroke();
-  c.fillStyle = color;
-  c.fill();
-  return c.getImageData(0, 0, 26, 20);
 }
