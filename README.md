@@ -25,9 +25,11 @@ There is no server. GitHub Pages hosts everything except the live data, which th
 | Arrival times | Same, but only while a stop or vehicle is open (~430 KB each) | Every 30 s |
 | Base map | OpenFreeMap tiles, styled in `src/style.ts` | |
 
-The site opens on **Diagram**, a subway-style map of rail, Rapid and the frequent local routes. **Map** shows every route on real streets, **3D** adds buildings and vehicles, and **Orbit** circles downtown by itself.
+The site opens on **Diagram**, a subway-style map of rail, Rapid and the frequent local routes. **Map** shows every route on real streets, **3D** adds buildings and vehicles, and **Orbit** circles downtown by itself. Switching between the diagram and the others slides every line from its drawn shape to its real one (`src/morph.ts`), keeping whatever you've selected in view.
 
-The diagram's layout is designed by hand in `scripts/build_diagram.py` (grid coordinates for lines and stations). The script orders and spaces lines that share a street, rounds the corners, finds clear spots for names, and writes `src/diagram.json`, which is committed. Rerun it after changing the layout or when a route is redrawn; it stops if a station no longer matches a real stop. `src/diagram.ts` places live vehicles by working out which two stations they're between.
+The diagram's layout is designed by hand in `scripts/build_diagram.py` (grid coordinates for lines and stations). The script orders and spaces lines that share a street, rounds the corners, finds clear spots for names, and writes `src/diagram.json` and `src/diagram-night.json`, which are committed. The night one is for the Night Owl routes, on dark paper. Rerun it after changing the layout or when a route is redrawn; it stops if a station no longer matches a real stop. `src/diagram.ts` places live vehicles by working out which two stations they're between.
+
+`src/hours.ts` knows when every route runs on every date in the schedule, holidays included. Routes that aren't running go grey, and once the day's routes wind down after midnight the diagram switches to its night sheet. The clock in the corner (`src/when.ts`) opens a slider for looking at any hour of the coming week; live vehicles are hidden while you do.
 
 `src/vehicles.ts` does the animation. Vehicles report about every 18 s, so each one glides along its route line to its latest reported position. The map therefore runs about one update behind, but never invents a place a bus hasn't been.
 

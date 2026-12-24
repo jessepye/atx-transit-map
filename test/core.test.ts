@@ -4,6 +4,7 @@ import { decode, Path, type LngLat } from '../src/geo';
 import { parseTripUpdates, parseVehicles } from '../src/feed';
 import { Network } from '../src/network';
 import { anchors, LINES, STATIONS } from '../src/diagram';
+import { Hours, now } from '../src/hours';
 import { Fleet } from '../src/vehicles';
 
 // Out 1 km east, then back along the same street.
@@ -89,5 +90,33 @@ describe('diagram', () => {
       expect(a.length).toBeGreaterThan(calls.length * 0.9);
       expect(steady(a, dir)).toBe(true);
     }
+  });
+});
+
+describe('Hours', () => {
+  const week = { trips: 100, routes: { day: [[300, 1470, 10]], owl: [[1450, 1700, 25]] } }, sunday = { trips: 60, routes: { day: [[360, 1400, 20]] } };
+  // Two weeks from Monday, January 11, 2027, with a holiday on the first Friday
+  const dates = Object.fromEntries(Array.from({ length: 14 }, (_, i) => [String(20270111 + i), i % 7 === 6 || i === 4 ? 1 : 0]));
+  const h = new Hours({ days: [week, sunday] as any, dates });
+  const on = (date: string, minute: number) => [...h.running({ date, minute })!.keys()].sort();
+
+  it('keeps a night with the day it started on', () => {
+    expect(now(Date.parse('2027-01-13T07:30:00Z'))).toEqual({ date: '20270112', minute: 1530 }); // 1:30 AM Wednesday
+    expect(now(Date.parse('2027-01-13T13:30:00Z'))).toEqual({ date: '20270113', minute: 450 });
+  });
+  it('knows what runs when', () => {
+    expect(on('20270112', 700)).toEqual(['day']);
+    expect(on('20270112', 1460)).toEqual(['day', 'owl']);
+    expect(on('20270112', 1600)).toEqual(['owl']);
+    expect(on('20270113', 160)).toEqual(['owl']); // the same moment, counted from the next day
+    expect(on('20270117', 1600)).toEqual([]);
+    expect(h.running({ date: '20300101', minute: 700 })).toBeNull();
+  });
+  it('finds the next start across a gap', () => expect(h.next('owl', { date: '20270117', minute: 1600 })).toEqual({ date: '20270118', minute: 1450 }));
+  it('sums up a week, and picks out holidays', () => {
+    expect(h.usual('owl', '20270112').map((g) => g.days)).toEqual(['Monday to Saturday nights', 'Sunday']);
+    expect(h.exceptions('day', '20270112').map((x) => x.date)).toEqual(['20270115']);
+    expect(h.reduced('20270115')).toBe(true);
+    expect(h.reduced('20270117')).toBe(false);
   });
 });

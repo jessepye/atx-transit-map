@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draw the subway-style diagram: src/diagram.json.
+"""Draw the subway-style diagrams: src/diagram.json by day, src/diagram-night.json for Night Owl.
 
 The layout is designed by hand on a grid (LINES and STATIONS below), because clarity is a
 judgement call. This script does the fiddly parts: ordering lines that run side by side so they
@@ -9,7 +9,7 @@ really is so live vehicles can be placed on the diagram.
 Run after changing the layout, or when a route is redrawn:  python3 scripts/build_diagram.py
 Needs public/data/network.json (npm run data). The output is committed.
 """
-import json, math, sys
+import json, math, subprocess, sys
 from itertools import combinations
 from pathlib import Path
 
@@ -86,6 +86,49 @@ S = [
     ("Brush Country", 1, 2, "333", "Brush Country/William"), ("West Gate", 4, 2, "333", "William Cannon/West Gate"),
     ("Loyola / Manor", 27.5, 31, "337", "Loyola/Manor"), ("Balcones", 5, 32, "337", "Northland/Balcones"),
 ]
+
+# Night Owl routes run out one way and back another at their far ends, so those have a second path
+# marked with "~". Both belong to the same line and share a lane wherever they overlap.
+NIGHT_LINES = {
+    "481": ("#a56de2", [(10, 16), (10, 27), (12, 29), (12, 34), (13, 35), (11, 37), (11, 39), (15, 39)]),
+    "481~": ("#a56de2", [(15, 39), (15, 37), (13, 35), (12, 34), (12, 29), (10, 27), (10, 16)]),
+    "483": ("#f2b90c", [(10, 16), (10, 13), (19, 13), (19, 10), (22, 10), (22, 13), (27, 13), (31, 9)]),
+    "484": ("#ff4f9a", [(10, 16), (8, 16), (4, 12), (4, 8), (5, 7), (5, 5), (3, 5)]),
+    "484~": ("#ff4f9a", [(3, 5), (3, 7), (4, 8), (4, 12), (8, 16), (10, 16)]),
+    "485": ("#2bbf9f", [(10, 16), (12, 18), (25, 18), (26, 19), (26, 20), (22, 24), (22, 28), (20, 30), (20, 33), (21, 34), (21, 36)]),
+    "486": ("#4aa3ff", [(10, 16), (10, 2), (20, 2)]),
+    "486~": ("#4aa3ff", [(20, 2), (20, 5), (10, 5), (10, 16)]),
+}
+NIGHT_S = [
+    ("6th / Lavaca", 10, 16, "481 483 484 485 486", "517 Lavaca/6th"),
+    ("Capitol", 10, 20, "481", "Capitol Station"), ("UT West Mall", 10, 23, "481", "West Mall"), ("Dean Keeton", 10, 24.5, "481", "UT Dean Keeton"),
+    ("31st Street", 10, 26, "481", "31st Street"), ("Hyde Park", 11, 28, "481", "Hyde Park Station"), ("Triangle", 12, 29, "481", "Triangle Station"),
+    ("North Loop East", 12, 30.5, "481", "North Loop East"), ("Brentwood", 12, 32, "481", "Brentwood Station"), ("Crestview", 12, 34, "481", "Crestview Station"),
+    ("North Lamar", 13, 35, "481", "North Lamar Transit"), ("Fairfield", 14.3, 36.3, "481", "Fairfield Rapid"), ("Ohlen", 11, 37.6, "481", "Research/Ohlen"),
+    ("Northgate", 11, 39, "481", "Rundberg/Northgate"), ("Rundberg", 15, 39, "481", "9302 Lamar/Rundberg"),
+    ("Auditorium Shores", 10, 13, "483 486", "Auditorium Shores"), ("Travis Heights", 14, 13, "483", "Riverside/Travis Heights"), ("Town Creek", 19, 13, "483", "Riverside/Town Creek"),
+    ("Burton", 19, 10, "483", "Burton/Oltorf"), ("Oltorf East", 22, 10, "483", "Oltorf East"), ("Riverside", 22, 13, "483", "Riverside/Pleasant Valley"),
+    ("Grove", 25, 13, "483", "Riverside/Grove"), ("Montopolis", 27.3, 12.7, "483", "Riverside/Montopolis"), ("Airport", 31, 9, "483", "Abia Lower"),
+    ("5th / Lamar", 8, 16, "484", "500 Lamar/5th"), ("Barton Springs", 5.2, 13.2, "484", "Barton Springs Station"), ("Lamar Square", 4, 11.5, "484", "Lamar Square"),
+    ("Oltorf West", 4, 10, "484", "Oltorf West"), ("Bluebonnet", 4, 8.7, "484", "Bluebonnet"), ("Broken Spoke", 3, 6.5, "484", "Broken Spoke"),
+    ("Menchaca", 5, 6.2, "484", "Menchaca/Larchmont"), ("Victory", 3, 5, "484", "4205 Victory"),
+    ("7th / Red River", 14, 18, "485", "7th/Red River"), ("7th / Chicon", 18.5, 18, "485", "Chicon"), ("7th / Pleasant Valley", 22, 18, "485", "7th/Pleasant Valley"),
+    ("7th / Springdale", 25, 18, "485", "7th/Springdale"), ("Oak Springs", 24.5, 21.5, "485", "Airport/Oak Springs"), ("MLK", 23, 23, "485", "Airport/Martin Luther"),
+    ("Manor / Airport", 22, 24.6, "485", "Airport/Manor"), ("Mueller", 22, 28, "485", "Barbara Jordan/Mueller"), ("51st / Cameron", 20.7, 29.3, "485", "Cameron/52nd"),
+    ("Cameron", 20, 31.6, "485", "Cameron/Glencrest"), ("St Johns", 21, 34, "485", "Cameron/St Johns"), ("Norwood", 21, 36, "485", "Norwood Transit"),
+    ("SoCo", 10, 11.5, "486", "Soco Station"), ("Oltorf", 10, 10, "486", "Oltorf Station"), ("St Edwards", 10, 8.5, "486", "St Edwards Station"),
+    ("St Elmo", 10, 6.6, "486", "St Elmo Station"), ("Stassney", 10, 5, "486", "Congress/Mockingbird"), ("Little Texas", 10, 3.5, "486", "Little Texas"),
+    ("Bluff Springs", 14.5, 2, "486", "1626 William Cannon"), ("Stassney / I-35", 14.5, 5, "486", "1706 Stassney"), ("Dove Springs", 18, 5, "486", "Stassney/Chaparral"),
+    ("Village Square", 20, 3.5, "486", "Village Square"), ("Nuckols Crossing", 20, 2, "486", "5201 William Cannon"),
+]
+if len(sys.argv) < 2:
+    for which in ("day", "night"):
+        subprocess.run([sys.executable, __file__, which], check=True)
+    sys.exit()
+NIGHT = sys.argv[1] == "night"
+if NIGHT:
+    LINES, S = NIGHT_LINES, NIGHT_S
+base = lambda k: k.rstrip("~")
 LAKE = [(-1, 13.75), (27.8, 13.75), (34, 7.55)]
 
 
@@ -105,7 +148,7 @@ edge = lambda a, b: (a, b) if a < b else (b, a)
 sharing = {}
 for k, p in PATHS.items():
     for a, b in zip(p, p[1:]):
-        sharing.setdefault(edge(a, b), set()).add(k)
+        sharing.setdefault(edge(a, b), set()).add(base(k))
 order = {e: sorted(ls) for e, ls in sharing.items()}
 wants = []  # (edge, left line, right line): how lines should sit, seen along the edge's own direction
 
@@ -136,12 +179,14 @@ def side(q, at, came, ahead_p):
 
 pairs = []
 for a, b in combinations(PATHS, 2):
+    if base(a) == base(b):
+        continue
     p, q = PATHS[a], PATHS[b]
     for i, j in shared_runs(p, q):
         run = p[i:j + 1]
         end = side(q, run[-1], run[-2], p[j + 1] if j + 1 < len(p) else None)
         start = -side(q, run[0], run[1], p[i - 1] if i else None)
-        pairs.append((a, b, run, start, end))
+        pairs.append((base(a), base(b), run, start, end))
 
 
 def is_left(e, forward, b, a):
@@ -180,10 +225,11 @@ for e in order:
 
 def oriented(chain):
     """Which way each edge of a chain faces relative to one line's travel, so swaps agree."""
-    k = next(iter(sharing[chain[0]]))
+    k = sorted(sharing[chain[0]])[0] if NIGHT else next(iter(sharing[chain[0]]))
     way = {}
-    for a, b in zip(PATHS[k], PATHS[k][1:]):
-        way.setdefault(edge(a, b), a < b)
+    for p in (PATHS[k], PATHS.get(k + "~", [])[::-1]):
+        for a, b in zip(p, p[1:]):
+            way.setdefault(edge(a, b), a < b)
     return {e: way[e] for e in chain}
 
 
@@ -231,7 +277,7 @@ def shifted(k):
     legs = []
     for a, b in zip(p, p[1:]):
         o = order[edge(a, b)]
-        lane = (o.index(k) - (len(o) - 1) / 2) * GAP * (1 if a < b else -1)  # + is right of travel
+        lane = (o.index(base(k)) - (len(o) - 1) / 2) * GAP * (1 if a < b else -1)  # + is right of travel
         d = math.hypot(b[0] - a[0], b[1] - a[1])
         u = ((b[0] - a[0]) / d, (b[1] - a[1]) / d)
         legs.append((a, b, u, lane))
@@ -284,7 +330,7 @@ geo = lambda q: [round(ORIGIN[0] + (q[0] - AT[0]) * UNIT / KX, 6), round(ORIGIN[
 drawn = {k: shifted(k) for k in LINES}
 stops_of = {}
 for p in NET["patterns"]:
-    if p["r"] in LINES:
+    if p["r"] in LINES:  # the "~" paths use the same stops
         stops_of.setdefault(p["r"], set()).update(p["st"])
 
 stations, stopping, missing = [], {k: [] for k in LINES}, []
@@ -299,8 +345,11 @@ for i, (name, x, y, ks, words) in enumerate(S):
     if spread > 500:
         missing.append(f"{name}: '{words}' matches stops {spread:.0f} m apart: {sorted({s[1] for s in found})}")
     spots = []
-    for k in ks:
+    single = {k for k in ks if k + "~" not in LINES}
+    for k in ks + [k + "~" for k in ks if k not in single]:
         for off, along, q in nearest(drawn[k], (x, y)):
+            if off > 0.6 and k not in single:
+                continue
             if off > 1.6:
                 missing.append(f"{name}: line {k} passes {off:.1f} units away")
             stopping[k].append([round(along * UNIT), i])
@@ -365,9 +414,11 @@ ends = []
 
 def add_badges():
     for k in LINES:
+        if k != base(k):
+            continue
         for tip, inner in ((drawn[k][0], drawn[k][1]), (drawn[k][-1], drawn[k][-2])):
-            if any(e["r"] == k and math.dist(e["tip"], tip) < 1.5 for e in ends):
-                continue  # a loop that ends where it began
+            if any(e["r"] == k and math.dist(e["tip"], tip) < 1.5 for e in ends) or (NIGHT and tip == drawn[k][0]):
+                continue  # a loop that ends where it began, or the downtown stop that every Night Owl route shares
             d = math.dist(tip, inner)
             out = math.atan2(tip[1] - inner[1], tip[0] - inner[0])
             w, h = 0.34 + 0.42 * len(k), 0.95
@@ -397,8 +448,8 @@ for b in bars:
 for e in ends:
     del e["tip"]
 
-(ROOT / "src/diagram.json").write_text(json.dumps({
-    "lines": [{"id": k, "color": LINES[k][0], "path": [geo(q) for q in drawn[k]], "stops": sorted(stopping[k])} for k in LINES],
+(ROOT / ("src/diagram-night.json" if NIGHT else "src/diagram.json")).write_text(json.dumps({
+    "lines": [{"id": base(k), "color": LINES[k][0], "path": [geo(q) for q in drawn[k]], "stops": sorted(stopping[k])} for k in LINES],
     "stations": stations, "lake": [geo(q) for q in LAKE], "ends": ends, "unit": UNIT, "size": SIZE,
 }, separators=(",", ":")))
 print(f"{len(LINES)} lines, {len(stations)} stations, crossing score {best}")

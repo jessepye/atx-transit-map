@@ -3,20 +3,23 @@ import '@fontsource/barlow-semi-condensed/latin-600.css';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import './app.css';
 import { fetchFeed, parseTripUpdates, parseVehicles, TRIP_UPDATES, VEHICLES } from './feed';
-import { inDiagram, STATIONS, stationStops } from './diagram';
+import { inDiagram, isNight, LINES, STATIONS, stationStops } from './diagram';
+import { loadHours } from './hours';
 import { loadNetwork } from './network';
 import { motionOk, TransitMap, type Mode } from './map';
 import { Panel, type View } from './panel';
-import { Fleet } from './vehicles';
+import { Fleet, STALE_S } from './vehicles';
+import { When } from './when';
 
 const $ = (id: string) => document.getElementById(id)!;
 const status = (text: string) => { $('status').textContent = text; };
 
 async function main() {
   status('Loading the map…');
-  const [net] = await Promise.all([loadNetwork(), document.fonts.load('600 27px "Barlow Semi Condensed"')]);
+  const [net, hours] = await Promise.all([loadNetwork(), loadHours(), document.fonts.load('600 27px "Barlow Semi Condensed"')]);
   const fleet = new Fleet(net);
   const map = new TransitMap($('map'), net, (hit) => {
+    if (when.isOpen) when.setOpen(false);
     if (!hit) show({ at: 'home' }, false);
     else if ('vehicle' in hit) show({ at: 'vehicle', id: hit.vehicle });
     else if ('stop' in hit) show({ at: 'stop', ix: hit.stop });
@@ -28,7 +31,24 @@ async function main() {
     panel.render();
     for (const b of document.querySelectorAll<HTMLElement>('#modes button')) b.setAttribute('aria-pressed', String(b.dataset.mode === mode));
   });
-  const panel = new Panel($('sign'), $('body'), net, fleet, show);
+  const panel = new Panel($('sign'), $('body'), net, fleet, hours, show);
+  const when = new When($('when'), hours, net, updateService);
+
+  /** Bring everything into line with the time being looked at, which is usually now. */
+  function updateService() {
+    const { moment, picked } = when;
+    const due = hours.running(moment);
+    const on = due && new Set(due.keys());
+    // The night sheet takes over once Night Owl is out and the day's last few trips are winding down
+    const night = !!on && [...on].some(isNight) && LINES.filter((l) => !l.night && on.has(l.id)).length <= 5;
+    // A late bus is still running, whatever the timetable says
+    if (on && !picked) for (const v of fleet.all()) if (Date.now() / 1000 - v.fix.time < STALE_S) on.add(v.route.id);
+    panel.service = { moment, picked: picked !== null, night, on };
+    document.body.dataset.sheet = night ? 'night' : 'day';
+    map.setService(on && [...on].sort(), night, picked === null);
+    when.refresh();
+    panel.renderBody();
+  }
 
   function show(view: View, move = true) {
     // Some things only exist on one of the views, so switch when they're opened from the other.
@@ -82,7 +102,7 @@ async function main() {
       const { vehicles, time } = parseVehicles(await fetchFeed(VEHICLES));
       fleet.update(vehicles, performance.now());
       good = time;
-      panel.renderBody();
+      updateService();
     } catch (e) {
       console.warn('Vehicle feed', e);
     }
@@ -112,6 +132,7 @@ async function main() {
   panel.render();
   await map.ready();
   map.highlight(null);
+  updateService();
   map.setMode('diagram');
   status('Finding buses…');
   await refreshVehicles();
@@ -127,6 +148,7 @@ async function main() {
   }, 15_000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) void refreshVehicles(); });
   setInterval(() => panel.tick(), 1000);
+  setInterval(updateService, 20_000);
 
   // On phones the credits cover the map, so fold them behind the (i) after a moment.
   if (innerWidth < 1000) setTimeout(() => document.querySelector('.maplibregl-ctrl-attrib')?.classList.remove('maplibregl-compact-show'), 6000);
@@ -158,7 +180,8 @@ async function main() {
     // Keep whatever is selected when switching, unless the new view can't show it.
     const v = panel.view;
     if (mode === 'diagram' && v.at === 'stop') {
-      const s = net.stops[v.ix], ix = STATIONS.findIndex((st) => stationStops(net, st).includes(s));
+      const s = net.stops[v.ix], at = (night: boolean) => STATIONS.findIndex((st) => st.night === night && stationStops(net, st).includes(s));
+      const { night } = panel.service, ix = at(night) >= 0 ? at(night) : at(!night);
       show(ix >= 0 ? { at: 'station', ix } : { at: 'home' }, false);
     }
     const route = v.at === 'route' ? v.id : v.at === 'vehicle' ? fleet.get(v.id)?.v.route.id : undefined;
@@ -174,7 +197,10 @@ async function main() {
       { maximumAge: 60_000, timeout: 10_000 },
     );
   });
-  addEventListener('keydown', (e) => { if (e.key === 'Escape') show({ at: 'home' }); });
+  addEventListener('keydown', (e) => { if (e.key !== 'Escape') return;
+    if (when.isOpen) when.setOpen(false);
+    else show({ at: 'home' });
+  });
 }
 
 main().catch((e) => {

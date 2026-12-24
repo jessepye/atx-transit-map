@@ -1,5 +1,6 @@
 import type { TripUpdate } from './feed';
-import { LINE_COLOR, STATIONS, stationStops } from './diagram';
+import { inDiagram, isNight, LINE_COLOR, STATIONS, stationStops } from './diagram';
+import { addDays, dayName, type Hours, type Moment, now, pace, say, shortDate, time } from './hours';
 import { byKind, COLOR, KINDS, tier, type Network, type Route, type Stop } from './network';
 import { STALE_S, type Fleet, type Vehicle } from './vehicles';
 
@@ -24,13 +25,17 @@ export function ago(s: number): string {
   return s < 90 ? `${Math.max(0, Math.round(s))} seconds ago` : `${Math.round(s / 60)} minutes ago`;
 }
 
+const tomorrow = (date: string) => addDays(date, 1);
+
 export class Panel {
   view: View = { at: 'home' };
   query = '';
   updates: TripUpdate[] | null = null;
   updatesFailed = false;
+  /** The time being looked at. Usually the present. */
+  service: { moment: Moment; picked: boolean; night: boolean; on: Set<string> | null } = { moment: now(), picked: false, night: false, on: null };
 
-  constructor(private readonly sign: HTMLElement, private readonly body: HTMLElement, private readonly net: Network, private readonly fleet: Fleet, private readonly go: (v: View) => void) {
+  constructor(private readonly sign: HTMLElement, private readonly body: HTMLElement, private readonly net: Network, private readonly fleet: Fleet, private readonly hours: Hours, private readonly go: (v: View) => void) {
     const click = (e: Event) => {
       const el = (e.target as Element).closest<HTMLElement>('[data-go]');
       if (el) this.go(JSON.parse(el.dataset.go!));
@@ -89,7 +94,7 @@ export class Panel {
 
   private badge(r: Route) {
     const color = (this.lineColors && LINE_COLOR.get(r.id)) || COLOR[r.kind];
-    return `<b class="badge" style="background:${color}">${esc(r.short)}</b>`;
+    return `<b class="badge" style="background:${color}${this.lineColors && isNight(r.id) ? ';color:#171a21' : ''}">${esc(r.short)}</b>`;
   }
 
   private link(v: View, inner: string, cls = 'row') {
@@ -119,11 +124,27 @@ export class Panel {
 
   private routeRow(r: Route, live: Map<string, number>) {
     const n = live.get(r.id) ?? 0;
-    return this.link({ at: 'route', id: r.id }, `${this.badge(r)}<span>${esc(r.name)}</span><small>${n ? `${n} live` : ''}</small>`, n ? 'row' : 'row idle');
+    return this.link({ at: 'route', id: r.id }, `${this.badge(r)}<span>${esc(r.name)}</span><small>${this.state(r, n)}</small>`, this.isOn(r) ? 'row' : 'row idle');
+  }
+
+  private isOn(r: Route) {
+    return this.service.on?.has(r.id) ?? true;
+  }
+
+  /** A few words on a route at the time being looked at. */
+  private state(r: Route, live: number): string {
+    const { moment, picked } = this.service;
+    if (live) return `${live} live`;
+    const w = this.hours.running(moment)?.get(r.id);
+    if (w) return w[2] && picked ? pace(w[2]) : '';
+    const next = this.hours.next(r.id, moment);
+    if (!next) return 'not running';
+    return `from ${next.minute - moment.minute + (next.date > moment.date ? 1440 : 0) < 1440 && next.date <= tomorrow(moment.date) ? time(next.minute) : dayName(next.date)}`;
   }
 
   private live() {
     const n = new Map<string, number>();
+    if (this.service.picked) return n; // positions are only known for the present
     for (const v of this.fleet.all()) n.set(v.route.id, (n.get(v.route.id) ?? 0) + 1);
     return n;
   }
@@ -140,10 +161,11 @@ export class Panel {
       if (!routes.length && !stops.length) return `<p class="note">Nothing matches “${esc(this.query.trim())}”. Try a route number, a street, or the stop ID printed on the sign.</p>`;
       return routes.map((r) => this.routeRow(r, live)).join('') + (stops.length ? `<h2>Stops</h2>${stops.map((s) => this.stopRow(s)).join('')}` : '');
     }
-    const all = [...this.net.routes.values()].sort(byKind);
+    const all = [...this.net.routes.values()].sort((a, b) => Number(this.isOn(b)) - Number(this.isOn(a)) || byKind(a, b));
     if (this.lineColors) {
       const row = (r: Route) => this.routeRow(r, live);
-      return `<h2>On this diagram</h2>${all.filter((r) => LINE_COLOR.has(r.id)).map(row).join('')}<h2>Other routes, shown on the map</h2>${all.filter((r) => !LINE_COLOR.has(r.id)).map(row).join('')}`;
+      const here = (r: Route) => inDiagram(r.id) && isNight(r.id) === this.service.night;
+      return `<h2>On this diagram</h2>${all.filter(here).map(row).join('')}<h2>Other routes</h2>${all.filter((r) => !here(r)).map(row).join('')}`;
     }
     return KINDS.flatMap((k) => {
       const rs = all.filter((r) => r.kind === k.kind);
@@ -167,7 +189,24 @@ export class Panel {
     const vs = this.fleet.all().filter((v) => v.route.id === id);
     const list = vs.sort((a, b) => (a.pattern?.d ?? 0) - (b.pattern?.d ?? 0) || a.nextStop - b.nextStop).map((v) => this.vehicleRow(v)).join('');
     const dirs = this.net.mainPatterns(id).map((p) => `<details><summary>Stops ${isHead(p.h)}</summary>${p.st.map((ix) => this.link({ at: 'stop', ix }, esc(this.net.stops[ix].name), 'stopline')).join('')}</details>`).join('');
-    return `<h2>Out right now</h2>${list || '<p class="note">Nothing on this route is reporting a location right now.</p>'}<h2>Stops</h2>${dirs}`;
+    return `<h2>Out right now</h2>${list || `<p class="note">${this.quiet(id)}</p>`}${this.timetable(id)}<h2>Stops</h2>${dirs}`;
+  }
+
+  /** Why there's nothing to see on a route at the moment. */
+  private quiet(id: string): string {
+    const at = now();
+    if (this.hours.running(at)?.has(id) ?? true) return 'Nothing on this route is reporting a location right now.';
+    const next = this.hours.next(id, at);
+    if (!next) return 'This route isn’t scheduled in the coming week.';
+    const late = next.minute >= 1440;
+    return `Not running now. Starts again ${next.date === at.date ? (late ? 'tonight' : 'today') : `${dayName(next.date)}${late ? ' night' : ''}`} at ${time(next.minute)}.`;
+  }
+
+  private timetable(id: string): string {
+    const today = now().date;
+    const row = (label: string, ws: Parameters<typeof say>[0], cls = '') => `<tr class="${cls}"><th scope="row">${label}</th><td>${say(ws).join('<br>')}</td></tr>`;
+    const usual = this.hours.usual(id, today).filter((g) => g.windows.length || g.days !== 'Every day');
+    return `<h2>Hours</h2><table>${usual.map((g) => row(g.days, g.windows)).join('')}${this.hours.exceptions(id, today).map((x) => row(shortDate(x.date), x.windows, 'special')).join('')}</table>`;
   }
 
   private vehicleRow(v: Vehicle) {
@@ -230,6 +269,6 @@ export class Panel {
       const inner = `${this.badge(r)}<span>${p?.h ? `To ${esc(p.h)}` : esc(r.name)}<small>${v ? 'On its way' : 'Not started yet'}</small></span><time>${when(time, now)}</time>`;
       return this.link(v ? { at: 'vehicle', id: v.id } : { at: 'route', id: r.id }, inner, v ? 'row' : 'row idle');
     });
-    return `<h2>Leaving next</h2>${rows.join('') || '<p class="note">Nothing due here in the next few hours.</p>'}`;
+    return `${this.service.picked ? '<p class="note">Arrival times are for right now, not the time you picked.</p>' : ''}<h2>Leaving next</h2>${rows.join('') || '<p class="note">Nothing due here in the next few hours.</p>'}`;
   }
 }

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Turn the published GTFS schedule (~48 MB zip) into two small files for the browser.
+"""Turn the published GTFS schedule (~48 MB zip) into three small files for the browser.
 
 public/data/network.json  routes, stops, simplified shapes, and stop patterns
 public/data/trips.json    trip id -> pattern index, to place live vehicles on a line
+public/data/hours.json    when each route runs, for every date in the schedule
 
 Standard library only. Run with: npm run data
 """
@@ -132,6 +133,31 @@ def kind(r):
     return "local"
 
 
+def minutes(t):
+    h, m, _ = t.split(":")
+    return int(h) * 60 + int(m)
+
+
+def windows(trips):
+    """[(start, end, direction)] in minutes -> stretches of steady service: [start, end, minutes between trips].
+
+    A break of over 75 minutes splits the day, as with commuter routes that skip midday. Times past
+    midnight keep counting (1500 is 1 AM), so a late trip stays with the day it started on.
+    """
+    groups = []
+    for t in sorted(trips):
+        if groups and t[0] - max(x[1] for x in groups[-1]) <= 75:
+            groups[-1].append(t)
+        else:
+            groups.append([t])
+    out = []
+    for g in groups:
+        starts = max(([t[0] for t in g if t[2] == d] for d in {t[2] for t in g}), key=len)
+        gaps = [b - a for a, b in zip(starts, starts[1:]) if b > a]
+        out.append([g[0][0], max(t[1] for t in g), round(median(gaps)) if len(gaps) > 1 else 0])
+    return out
+
+
 def main():
     download()
     z = zipfile.ZipFile(CACHE)
@@ -142,8 +168,11 @@ def main():
         routes[r["route_id"]] = {"id": r["route_id"], "short": short, "name": name, "kind": kind(r)}
     trips = {t["trip_id"]: t for t in rows(z, "trips.txt")}
 
-    stop_times = defaultdict(list)
+    stop_times, span = defaultdict(list), {}
     for s in rows(z, "stop_times.txt"):
+        if s["departure_time"]:
+            m, was = minutes(s["departure_time"]), span.get(s["trip_id"])
+            span[s["trip_id"]] = (min(was[0], m), max(was[1], m)) if was else (m, m)
         stop_times[s["trip_id"]].append((int(s["stop_sequence"]), s["stop_id"], float(s["shape_dist_traveled"] or 0)))
     raw = defaultdict(list)
     for s in rows(z, "shapes.txt"):
@@ -220,6 +249,26 @@ def main():
     for r in routes.values():
         r["daily"] = round(median([sum(per_service[r["id"], s] for s in on) for on in services.values()] or [0]))
 
+    # Many dates share the same timetable, so store each one once.
+    on = defaultdict(set)
+    for r in rows(z, "calendar_dates.txt"):
+        if r["exception_type"] == "1":
+            on[r["date"]].add(r["service_id"])
+    by_service = defaultdict(list)
+    for tid, t in trips.items():
+        if tid in span:
+            by_service[t["service_id"]].append((t["route_id"], (*span[tid], t["direction_id"])))
+    days, dates = [], {}
+    for d in sorted(on):
+        by_route = defaultdict(list)
+        for s in on[d]:
+            for r, t in by_service[s]:
+                by_route[r].append(t)
+        day = {"trips": sum(map(len, by_route.values())), "routes": {r: windows(ts) for r, ts in sorted(by_route.items())}}
+        if day not in days:
+            days.append(day)
+        dates[d] = days.index(day)
+
     def delta(line):
         out, la, lo = [], 0, 0
         for a, b in line:
@@ -234,6 +283,7 @@ def main():
     dump("network.json", {"version": info["feed_version"], "routes": list(routes.values()), "stops": stops,
                           "shapes": [delta(s["line"]) for s in shapes], "patterns": patterns})
     dump("trips.json", trip_pat)
+    dump("hours.json", {"days": days, "dates": dates})
     if len(routes) < 20 or len(trip_pat) < 1000:
         sys.exit("Schedule looks truncated; refusing to publish it.")
     print(f"{len(routes)} routes, {len(stops)} stops, {len(shapes)} shapes ({sum(len(s['line']) for s in shapes):,} points), "

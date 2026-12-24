@@ -8,7 +8,7 @@ import { STALE_S, type Fleet, type Vehicle } from './vehicles';
 import { heading, metres, offset, type LngLat } from './geo';
 import { arrowIcon, ICON_RATIO, iconLength, vehicleIcon } from './icons';
 import { TRAINSETS } from './models';
-import { Diagram, inDiagram, LINE_COLOR, STATIONS } from './diagram';
+import { Diagram, inDiagram, isNight, LINE_COLOR, STATIONS } from './diagram';
 import { ease, Morph } from './morph';
 import { VehicleScene, type Placement } from './scene';
 
@@ -72,6 +72,9 @@ export class TransitMap {
   private morphing: { to: Mode; start: number; ms: number } | null = null;
   private station: number | null = null;
   private buildingOpacity = 0.7;
+  private running: string[] | null = null;
+  private night = false;
+  private live = true;
   private readonly mapLayers: string[] = [];
 
   get tilted() {
@@ -97,7 +100,7 @@ export class TransitMap {
     this.addLayers();
     this.gl.setSky(sky);
     this.mapLayers.push(...this.gl.getStyle().layers.map((l) => l.id), 'vehicle-3d');
-    for (const [id, color] of LINE_COLOR) this.gl.addImage(`line-${id}`, pill(this.net.routes.get(id)?.short ?? id, color, '#fff'), { pixelRatio: 2 });
+    for (const [id, color] of LINE_COLOR) this.gl.addImage(`line-${id}`, pill(this.net.routes.get(id)?.short ?? id, color, isNight(id) ? '#171a21' : '#fff'), { pixelRatio: 2 });
     this.diagram.addLayers();
     this.morph.addLayers();
     // Any grab of the map means "let me drive".
@@ -226,7 +229,7 @@ export class TransitMap {
     this.diagram.shown = [];
     this.lastReal.clear();
     const features: Feature[] = [];
-    for (const { v, moving, along, pos } of fleet.frame(now)) {
+    for (const { v, moving, along, pos } of this.vehicles(fleet, now)) {
       this.lastReal.set(v.id, pos);
       const spot = this.diagram.place(v.pattern, along);
       if (!spot) continue;
@@ -253,7 +256,7 @@ export class TransitMap {
     const local = (p: LngLat): [number, number] => { const m = MercatorCoordinate.fromLngLat(p); return [(m.x - ORIGIN.x) / UNIT, -(m.y - ORIGIN.y) / UNIT]; };
     const allDots = this.focus === null && zoom < dotsBelow(this.mode);
     this.shown = [];
-    for (const { v, moving, pos: centre, bearing, path, along } of fleet.frame(now)) {
+    for (const { v, moving, pos: centre, bearing, path, along } of this.vehicles(fleet, now)) {
       const { kind } = v.route;
       const dim = this.focus !== null && !this.focus.includes(v.route.id);
       const selected = v.id === this.selected, stale = wall - v.fix.time > STALE_S;
@@ -313,9 +316,35 @@ export class TransitMap {
     if (this.mode === 'orbit' && now > this.orbitFrom) this.gl.setBearing(this.gl.getBearing() + (dt / 1000) * (360 / LAP_S));
   }
 
+  /** Which routes are running at the time being shown, and whether that's the present. */
+  setService(running: string[] | null, night: boolean, live: boolean) {
+    const same = night === this.night && live === this.live && String(running) === String(this.running);
+    if (same) return;
+    if (this.morphing) this.settle();
+    const sheet = this.diagram.night;
+    Object.assign(this, { running, night, live });
+    this.restyle();
+    if (this.mode === 'diagram' && this.diagram.night !== sheet) this.fitDiagram();
+  }
+
+  private restyle() {
+    const { gl, focus, running } = this;
+    // A line you've picked decides the sheet: asking for a Night Owl route at noon shows the night one.
+    this.diagram.setNight(focus?.length ? focus.every(isNight) : this.night);
+    this.diagram.highlight(focus, this.station, running);
+    const on: any = running ? ['in', ['get', 'r'], ['literal', running]] : true;
+    gl.setPaintProperty('route', 'line-color', focus ? paleColor : (['case', on, lineColor, '#dcdfe3'] as any));
+    for (const id of ['route', 'route-casing']) gl.setLayoutProperty(id, 'line-sort-key', ['+', ['get', 'rank'], ['case', on, 20, 0]]);
+    for (const [id] of SHIELDS) gl.setFilter(id, ['all', ['==', ['get', 'shield'], id], focus ? ['in', ['get', 'r'], ['literal', focus]] : on] as any);
+  }
+
+  /** Vehicles are only known for the present. */
+  private vehicles(fleet: Fleet, now: number) {
+    return this.live ? fleet.frame(now) : [];
+  }
+
   /** Fade everything except these routes. Null shows the whole network. */
   highlight(routeIds: string[] | null, stops: Stop[] = [], bigStop: number | null = null, vehicle: string | null = null, station: number | null = null) {
-    this.diagram.highlight(routeIds, station);
     this.focus = routeIds;
     this.selected = vehicle;
     this.station = station;
@@ -324,8 +353,7 @@ export class TransitMap {
     const filter: any = routeIds ? ['in', ['get', 'r'], ['literal', routeIds]] : ['boolean', false];
     this.gl.setFilter('route-focus', filter);
     this.gl.setFilter('route-focus-casing', filter);
-    for (const [id] of SHIELDS) this.gl.setFilter(id, routeIds ? ['all', ['==', ['get', 'shield'], id], filter] : ['==', ['get', 'shield'], id]);
-    this.gl.setPaintProperty('route', 'line-color', routeIds ? paleColor : lineColor);
+    this.restyle();
     this.gl.setPaintProperty('building-3d', 'fill-extrusion-opacity', this.buildingOpacity);
     this.gl.setPaintProperty('route-casing', 'line-opacity', routeIds ? 0 : 0.7);
     (this.gl.getSource('focus-stops') as GeoJSONSource).setData(fc(stops.map((s) => ({ type: 'Feature', properties: { ix: s.ix, big: s.ix === bigStop }, geometry: { type: 'Point', coordinates: s.pos } }))));
@@ -434,7 +462,7 @@ export class TransitMap {
     const lines = this.focus?.filter(inDiagram);
     if (to === 'diagram') {
       if (this.station !== null) return { ...this.beside(mid(STATIONS[this.station].bar), 11.6), ...flat };
-      return { ...around(this.diagram.points(lines?.length === 1 ? lines : undefined), 24, 12), ...flat };
+      return { ...around(this.diagram.points(lines?.length === 1 ? lines : undefined), innerWidth <= 720 ? 10 : 24, 12), ...flat };
     }
     if (to === 'orbit') return this.orbitView();
     const pose = to === '3d' ? tilt : flat;
@@ -466,11 +494,11 @@ export class TransitMap {
     gl.setPaintProperty('d-lake', 'line-opacity', 1 - fade(0.1, 0.5));
     for (const [id, full] of [['route', 1], ['route-casing', this.focus ? 0 : 0.7]] as const) gl.setPaintProperty(id, 'line-opacity', full * fade(0.75, 1));
     gl.setPaintProperty('building-3d', 'fill-extrusion-opacity', this.buildingOpacity * fade(0.7, 1));
-    const vehicles = fleet.frame(now).flatMap(({ v, moving, pos, bearing, along }) => {
+    const vehicles = this.vehicles(fleet, now).flatMap(({ v, moving, pos, bearing, along }) => {
       const spot = this.diagram.place(v.pattern, along);
       return spot ? [{ id: v.id, r: v.route.id, from: spot.pos, to: pos, fromBearing: spot.bearing, toBearing: bearing, moving }] : [];
     });
-    this.morph.draw(k, { routes: this.focus, station: this.station, vehicle: this.selected }, vehicles);
+    this.morph.draw(k, { routes: this.focus, station: this.station, running: this.running, night: this.diagram.night }, vehicles);
     if (t >= 1) this.settle();
   }
 
@@ -494,7 +522,7 @@ export class TransitMap {
     const b = new LngLatBounds();
     for (const p of this.diagram.points(routes)) b.extend(p);
     this.clearPadding();
-    this.gl.fitBounds(b, { padding: this.padding(24), duration: this.started && motionOk() ? 600 : 0 });
+    this.gl.fitBounds(b, { padding: this.padding(innerWidth <= 720 ? 10 : 24), duration: this.started && motionOk() ? 600 : 0 });
   }
 
   goStation(ix: number) {
@@ -529,7 +557,7 @@ export class TransitMap {
   /** Keep whatever we're showing clear of the panel, or of just the search bar when it's closed. */
   private padding(p: number) {
     const home = document.body.dataset.view === 'home';
-    if (innerWidth <= 720) return { top: p + 30, left: p, right: p, bottom: p + (home ? 120 : innerHeight * 0.45) };
+    if (innerWidth <= 720) return { top: p + 30, left: p, right: p, bottom: p + (home ? 150 : innerHeight * 0.45) };
     return home ? { top: p + 56, right: p, bottom: p, left: p } : { top: p + 40, right: p, bottom: p, left: p + (innerWidth < 1000 ? 316 : 380) };
   }
 

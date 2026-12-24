@@ -12,13 +12,13 @@ export const KINDS: { kind: Kind; label: string; color: string }[] = [
   { kind: 'local', label: 'Local', color: '#1967d2' },
   { kind: 'express', label: 'Express', color: '#00796b' },
   { kind: 'campus', label: 'UT shuttles', color: '#c26401' },
-  { kind: 'night', label: 'Night Owl', color: '#5f6368' },
+  { kind: 'night', label: 'Night Owl', color: '#3c4043' },
 ];
 export const COLOR = Object.fromEntries(KINDS.map((k) => [k.kind, k.color])) as Record<Kind, string>;
 
-/** Rail and Rapid, then local routes that run about every 15 minutes, then the rest. */
+/** Rail and Rapid, then local routes that run about every 15 minutes (and Night Owl, the main routes of the small hours), then the rest. */
 export type Tier = 'top' | 'frequent' | 'regular';
-export const tier = (r: Route): Tier => (r.kind === 'rail' || r.kind === 'rapid' ? 'top' : r.daily >= 100 ? 'frequent' : 'regular');
+export const tier = (r: Route): Tier => (r.kind === 'rail' || r.kind === 'rapid' ? 'top' : r.daily >= 100 || r.kind === 'night' ? 'frequent' : 'regular');
 
 export class Network {
   readonly routes = new Map<string, Route>();
