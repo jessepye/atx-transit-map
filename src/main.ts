@@ -3,7 +3,7 @@ import '@fontsource/barlow-semi-condensed/latin-600.css';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import './app.css';
 import { fetchFeed, parseTripUpdates, parseVehicles, TRIP_UPDATES, VEHICLES } from './feed';
-import { STATIONS } from './diagram';
+import { inDiagram, STATIONS, stationStops } from './diagram';
 import { loadNetwork } from './network';
 import { motionOk, TransitMap, type Mode } from './map';
 import { Panel, type View } from './panel';
@@ -17,8 +17,7 @@ async function main() {
   const [net] = await Promise.all([loadNetwork(), document.fonts.load('600 27px "Barlow Semi Condensed"')]);
   const fleet = new Fleet(net);
   const map = new TransitMap($('map'), net, (hit) => {
-    document.body.classList.remove('searching');
-    if (!hit) show({ at: 'home' });
+    if (!hit) show({ at: 'home' }, false);
     else if ('vehicle' in hit) show({ at: 'vehicle', id: hit.vehicle });
     else if ('stop' in hit) show({ at: 'stop', ix: hit.stop });
     else if ('station' in hit) show({ at: 'station', ix: hit.station });
@@ -38,12 +37,16 @@ async function main() {
     // Whole routes read best from above; single vehicles and stops are worth seeing up close.
     if (view.at === 'route' && move && map.tilted) map.setMode('map', false);
     else if (view.at !== 'home' && map.mode === 'orbit') map.setMode('3d', false);
+    const was = panel.view.at;
     panel.view = view;
-    document.body.classList.remove('searching');
+    document.body.classList.toggle('open', view.at !== 'home');
     if (view.at !== 'home') (document.activeElement as HTMLElement | null)?.blur();
     panel.render();
     $('body').scrollTop = 0;
-    if (view.at === 'home') map.highlight(null);
+    if (view.at === 'home') {
+      map.highlight(null);
+      if (move && was !== 'home' && map.mode === 'diagram') map.fitDiagram();
+    }
     if (view.at === 'choose') map.highlight(view.routes);
     if (view.at === 'route') {
       const main = net.mainPatterns(view.id);
@@ -52,7 +55,7 @@ async function main() {
       else if (move) map.fit(main);
     }
     if (view.at === 'station') {
-      map.highlight(STATIONS[view.ix].lines, [], null, null, view.ix);
+      map.highlight(STATIONS[view.ix].lines, stationStops(net, STATIONS[view.ix]), null, null, view.ix);
       if (move) map.goStation(view.ix);
     }
     if (view.at === 'stop') {
@@ -126,13 +129,22 @@ async function main() {
   setInterval(() => panel.tick(), 1000);
 
   // On phones the credits cover the map, so fold them behind the (i) after a moment.
-  if (innerWidth <= 720) setTimeout(() => document.querySelector('.maplibregl-ctrl-attrib')?.classList.remove('maplibregl-compact-show'), 6000);
+  if (innerWidth < 1000) setTimeout(() => document.querySelector('.maplibregl-ctrl-attrib')?.classList.remove('maplibregl-compact-show'), 6000);
+
+  // Unfolding a phone or turning it reshapes the screen, so frame the diagram again. Height alone
+  // changes whenever the browser's address bar slides away, which isn't a reason to move the map.
+  let width = innerWidth;
+  addEventListener('resize', () => {
+    if (innerWidth === width) return;
+    width = innerWidth;
+    if (map.mode === 'diagram' && panel.view.at === 'home') map.fitDiagram();
+  });
 
   let last = 0;
   const every = motionOk() ? 50 : 1000;
   const frame = (now: number) => {
     map.turn(now);
-    if (now - last >= every) {
+    if (now - last >= every || map.busy) {
       last = now;
       map.draw(fleet, now);
     }
@@ -143,7 +155,14 @@ async function main() {
   $('modes').addEventListener('click', (e) => {
     const mode = (e.target as HTMLElement).closest('button')?.dataset.mode as Mode | undefined;
     if (!mode) return;
-    if ((mode === 'orbit' || mode === 'diagram' || panel.view.at === 'station') && panel.view.at !== 'home') show({ at: 'home' });
+    // Keep whatever is selected when switching, unless the new view can't show it.
+    const v = panel.view;
+    if (mode === 'diagram' && v.at === 'stop') {
+      const s = net.stops[v.ix], ix = STATIONS.findIndex((st) => stationStops(net, st).includes(s));
+      show(ix >= 0 ? { at: 'station', ix } : { at: 'home' }, false);
+    }
+    const route = v.at === 'route' ? v.id : v.at === 'vehicle' ? fleet.get(v.id)?.v.route.id : undefined;
+    if (v.at !== 'home' && (mode === 'orbit' || (mode === 'diagram' && (v.at === 'choose' || (route && !inDiagram(route)))))) show({ at: 'home' }, false);
     map.setMode(mode);
   });
   $('locate').addEventListener('click', () => {

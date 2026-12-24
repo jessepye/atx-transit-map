@@ -51,6 +51,9 @@ export function anchors(net: Network, p: Pattern): [number, number][] {
   return best.length > 1 ? best : [];
 }
 
+/** The real stops a station on the diagram stands for. */
+export const stationStops = (net: Network, s: Station) => net.stops.filter((x) => metres(x.pos, s.at) < 260 && s.lines.some((r) => x.routes.has(r)));
+
 export class Diagram {
   private readonly table = new Map<Pattern, [number, number][]>();
   readonly layers: string[] = [];
@@ -136,6 +139,7 @@ export class Diagram {
 
   /** Corners of the drawing, or of some lines in it. */
   points(routes?: string[]): LngLat[] {
-    return LINES.filter((l) => !routes || routes.includes(l.id)).flatMap((l) => l.path);
+    const mine = (r: string) => !routes || routes.includes(r);
+    return [...LINES.filter((l) => mine(l.id)).flatMap((l) => l.path), ...raw.ends.filter((e) => mine(e.r)).map((e) => e.at as LngLat)];
   }
 }

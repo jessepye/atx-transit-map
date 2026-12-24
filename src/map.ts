@@ -9,6 +9,7 @@ import { heading, metres, offset, type LngLat } from './geo';
 import { arrowIcon, ICON_RATIO, iconLength, vehicleIcon } from './icons';
 import { TRAINSETS } from './models';
 import { Diagram, inDiagram, LINE_COLOR, STATIONS } from './diagram';
+import { ease, Morph } from './morph';
 import { VehicleScene, type Placement } from './scene';
 
 setWorkerUrl(workerUrl);
@@ -40,6 +41,9 @@ const metresPerPixel = (zoom: number) => (156543 * Math.cos((30.27 * Math.PI) / 
 /** Pixels from the ground up to a vehicle's number label in 3D. */
 const lift = (zoom: number) => 16 + 1.15 * 2 ** (zoom - 12);
 
+const NO_PADDING = { top: 0, right: 0, bottom: 0, left: 0 };
+const mid = ([a, b]: [LngLat, LngLat]): LngLat => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+
 export type Hit = { vehicle: string } | { stop: number } | { station: number } | { routes: string[] } | null;
 
 const kindColor = ['match', ['get', 'kind'], ...KINDS.flatMap((k) => [k.kind, k.color]), '#666'] as unknown as ExpressionSpecification;
@@ -64,6 +68,10 @@ export class TransitMap {
   private followFrom = 0;
 
   readonly diagram: Diagram;
+  private readonly morph: Morph;
+  private morphing: { to: Mode; start: number; ms: number } | null = null;
+  private station: number | null = null;
+  private buildingOpacity = 0.7;
   private readonly mapLayers: string[] = [];
 
   get tilted() {
@@ -71,7 +79,7 @@ export class TransitMap {
   }
 
   constructor(el: HTMLElement, private readonly net: Network, private readonly onPick: (hit: Hit) => void, private readonly onMode: (m: Mode) => void) {
-    this.gl = new MapGL({ container: el, style: baseStyle, center: [-97.735, 30.285], zoom: 11.6, minZoom: 9, maxZoom: 20, maxPitch: 80, attributionControl: false, canvasContextAttributes: { antialias: true } });
+    this.gl = new MapGL({ container: el, style: baseStyle, center: [-97.735, 30.285], zoom: 11.6, minZoom: 9, maxZoom: 20, maxPitch: 80, attributionControl: false, fadeDuration: 150, canvasContextAttributes: { antialias: true } });
     this.gl.addControl(new AttributionControl({ compact: true, customAttribution: 'Transit data: Texas Open Data Portal. Not an official transit agency map.' }), 'bottom-right');
     const text: [string, string][] = [];
     for (const p of net.patterns) {
@@ -81,6 +89,7 @@ export class TransitMap {
     for (const r of net.routes.values()) this.signs.set(r.id, text.push([r.short, r.name]) - 1);
     this.scene = new VehicleScene(text);
     this.diagram = new Diagram(this.gl, net);
+    this.morph = new Morph(this.gl, net);
   }
 
   async ready() {
@@ -90,12 +99,13 @@ export class TransitMap {
     this.mapLayers.push(...this.gl.getStyle().layers.map((l) => l.id), 'vehicle-3d');
     for (const [id, color] of LINE_COLOR) this.gl.addImage(`line-${id}`, pill(this.net.routes.get(id)?.short ?? id, color, '#fff'), { pixelRatio: 2 });
     this.diagram.addLayers();
+    this.morph.addLayers();
     // Any grab of the map means "let me drive".
     for (const type of ['mousedown', 'touchstart', 'wheel'] as const) this.gl.on(type, () => {
       this.following = null;
       if (this.mode === 'orbit') this.setMode('3d', false);
     });
-    this.gl.on('click', (e) => this.onPick(this.hit(e.point.x, e.point.y)));
+    this.gl.on('click', (e) => !this.morphing && this.onPick(this.hit(e.point.x, e.point.y)));
     this.gl.on('mousemove', (e) => {
       this.gl.getCanvas().style.cursor = this.hit(e.point.x, e.point.y) ? 'pointer' : '';
     });
@@ -214,8 +224,10 @@ export class TransitMap {
   private drawDiagram(fleet: Fleet, now: number) {
     const wall = Date.now() / 1000;
     this.diagram.shown = [];
+    this.lastReal.clear();
     const features: Feature[] = [];
-    for (const { v, moving, along } of fleet.frame(now)) {
+    for (const { v, moving, along, pos } of fleet.frame(now)) {
+      this.lastReal.set(v.id, pos);
       const spot = this.diagram.place(v.pattern, along);
       if (!spot) continue;
       const dim = this.focus !== null && !this.focus.includes(v.route.id);
@@ -226,6 +238,10 @@ export class TransitMap {
   }
 
   draw(fleet: Fleet, now: number) {
+    if (this.morphing) {
+      this.drawMorph(fleet, now);
+      return;
+    }
     if (this.mode === 'diagram') {
       this.drawDiagram(fleet, now);
       return;
@@ -302,79 +318,188 @@ export class TransitMap {
     this.diagram.highlight(routeIds, station);
     this.focus = routeIds;
     this.selected = vehicle;
+    this.station = station;
     this.following = null;
+    this.buildingOpacity = routeIds ? 0.35 : 0.7;
     const filter: any = routeIds ? ['in', ['get', 'r'], ['literal', routeIds]] : ['boolean', false];
     this.gl.setFilter('route-focus', filter);
     this.gl.setFilter('route-focus-casing', filter);
     for (const [id] of SHIELDS) this.gl.setFilter(id, routeIds ? ['all', ['==', ['get', 'shield'], id], filter] : ['==', ['get', 'shield'], id]);
     this.gl.setPaintProperty('route', 'line-color', routeIds ? paleColor : lineColor);
-    this.gl.setPaintProperty('building-3d', 'fill-extrusion-opacity', routeIds ? 0.35 : 0.7);
+    this.gl.setPaintProperty('building-3d', 'fill-extrusion-opacity', this.buildingOpacity);
     this.gl.setPaintProperty('route-casing', 'line-opacity', routeIds ? 0 : 0.7);
     (this.gl.getSource('focus-stops') as GeoJSONSource).setData(fc(stops.map((s) => ({ type: 'Feature', properties: { ix: s.ix, big: s.ix === bigStop }, geometry: { type: 'Point', coordinates: s.pos } }))));
   }
 
+  /** Everything animated needs frames as fast as the screen can show them. */
+  get busy() {
+    return this.morphing !== null;
+  }
+
   setMode(mode: Mode, move = true) {
-    const was = this.mode;
+    if (this.morphing) this.settle();
+    const was = this.mode, { gl } = this;
+    const flip = (was === 'diagram') !== (mode === 'diagram');
     this.mode = mode;
-    const on = this.tilted, { gl } = this;
-    const flip = (was === 'diagram') !== (mode === 'diagram') || !this.started;
-    if (flip) {
-      const show = (ids: string[], yes: boolean) => { for (const id of ids) gl.setLayoutProperty(id, 'visibility', yes ? 'visible' : 'none'); };
-      show(this.mapLayers, mode !== 'diagram');
-      show(this.diagram.layers, mode === 'diagram');
-      this.started = true;
+    this.setGestures();
+    this.onMode(mode);
+    if (flip && move && this.started && motionOk()) {
+      this.startMorph(mode);
+      return;
     }
+    this.setLayers();
+    this.started = true;
     if (mode === 'diagram') {
-      this.following = null;
-      gl.dragRotate.disable();
-      gl.touchZoomRotate.disableRotation();
-      gl.touchPitch.disable();
-      this.onMode(mode);
-      gl.setMaxZoom(12.6);
       gl.jumpTo({ pitch: 0, bearing: 0 });
       if (move) this.fitDiagram();
       return;
     }
-    gl.setMaxZoom(20);
-    gl.dragRotate.enable();
-    gl.touchZoomRotate.enableRotation();
-    gl.touchPitch.enable();
-    // The drawing isn't to scale, so its camera position means nothing on the real map.
-    if (flip && move && mode !== 'orbit') gl.jumpTo({ center: DOWNTOWN, zoom: mode === 'map' ? 12.6 : 14.6 });
-    for (const [id] of SHIELDS) gl.setLayoutProperty(id, 'visibility', on ? 'none' : 'visible');
-    gl.setLayoutProperty('pill', 'visibility', on ? 'visible' : 'none');
-    // In Orbit the vehicles are big enough to show their own direction, so skip the arrows.
-    gl.setLayoutProperty('arrow-3d', 'visibility', mode === '3d' ? 'visible' : 'none');
-    for (const id of ['icon', 'arrow']) gl.setLayoutProperty(id, 'visibility', on ? 'none' : 'visible');
-    gl.setLayoutProperty('building-3d', 'visibility', on ? 'visible' : 'none');
-    gl.setLayoutProperty('building', 'visibility', on ? 'none' : 'visible');
-    // Orbit is for looking, so drop the small print.
-    for (const id of ['stop', 'road-name']) gl.setLayoutProperty(id, 'visibility', mode === 'orbit' ? 'none' : 'visible');
-    if (mode === 'orbit') this.following = null;
     this.followFrom = performance.now() + 1450;
-    this.onMode(mode);
     if (!move) {
       gl.stop();
       return;
     }
-    const none = { top: 0, right: 0, bottom: 0, left: 0 };
+    // The drawing isn't to scale, so its camera position means nothing on the real map.
+    if (flip && mode !== 'orbit') gl.jumpTo({ center: DOWNTOWN, zoom: mode === 'map' ? 12.6 : 14.6 });
     const duration = motionOk() ? 1400 : 0;
     this.orbitFrom = performance.now() + duration + 50; // let the camera arrive before it turns
-    if (mode === 'orbit') gl.easeTo({ center: DOWNTOWN, zoom: innerWidth <= 720 ? 14.7 : 15.1, pitch: 71, bearing: gl.getBearing() || -20, padding: none, duration });
+    if (mode === 'orbit') gl.easeTo({ ...this.orbitView(), padding: NO_PADDING, duration });
     else if (mode === '3d') gl.easeTo({ pitch: 58, bearing: gl.getBearing() || -18, zoom: Math.max(gl.getZoom(), 14.6), duration });
     else gl.easeTo({ pitch: 0, bearing: 0, zoom: Math.min(gl.getZoom(), 12.9), duration });
   }
 
+  private orbitView() {
+    return { center: DOWNTOWN, zoom: innerWidth <= 720 ? 14.7 : 15.1, pitch: 71, bearing: this.gl.getBearing() || -20 };
+  }
+
+  private setGestures() {
+    const { gl } = this, turn = this.mode !== 'diagram';
+    this.following = null;
+    gl.dragRotate[turn ? 'enable' : 'disable']();
+    gl.touchZoomRotate[turn ? 'enableRotation' : 'disableRotation']();
+    gl.touchPitch[turn ? 'enable' : 'disable']();
+  }
+
+  private visible(ids: readonly string[], yes: boolean) {
+    for (const id of ids) this.gl.setLayoutProperty(id, 'visibility', yes ? 'visible' : 'none');
+  }
+
+  /** Turn on exactly the layers this view uses. */
+  private setLayers() {
+    const { mode, gl } = this, on = this.tilted, diagram = mode === 'diagram';
+    gl.setMaxZoom(diagram ? 12.6 : 20);
+    this.visible(this.mapLayers, !diagram);
+    this.visible(this.diagram.layers, diagram);
+    if (diagram) return;
+    this.visible(SHIELDS.map(([id]) => id), !on);
+    this.visible(['pill', 'building-3d'], on);
+    // In Orbit the vehicles are big enough to show their own direction, so skip the arrows.
+    this.visible(['arrow-3d'], mode === '3d');
+    this.visible(['icon', 'arrow', 'building'], !on);
+    // Orbit is for looking, so drop the small print.
+    this.visible(['stop', 'road-name'], mode !== 'orbit');
+  }
+
+  /** Slide between the diagram and the real map, with the camera and everything on it moving together. */
+  private startMorph(to: Mode) {
+    const { gl } = this, ms = 2800;
+    gl.stop();
+    gl.setMaxZoom(20);
+    this.visible(this.diagram.layers, false);
+    this.visible(this.mapLayers, true);
+    // The street map waits underneath a sheet of paper that fades. Its own transit layers stay
+    // hidden until the end, because the moving copies stand in for them.
+    this.visible([...SHIELDS.map(([id]) => id), 'route-focus', 'route-focus-casing', 'stop', 'focus-stop', 'dot', 'icon', 'arrow', 'pill', 'arrow-3d', 'vehicle-3d'], false);
+    const solid = to !== 'map' && to !== 'diagram';
+    const from3d = to === 'diagram' && gl.getPitch() > 20;
+    this.visible(['building-3d'], solid || from3d);
+    this.visible(['d-paper', 'd-lake'], true);
+    this.morph.show(true);
+    this.morphing = { to, start: performance.now(), ms };
+    this.orbitFrom = this.followFrom = performance.now() + ms + 80;
+    this.clearPadding();
+    gl.easeTo({ ...this.aim(to), duration: ms, easing: ease });
+  }
+
+  /** Where the camera should end up: on whatever is selected, or the usual view. */
+  private aim(to: Mode): { center: LngLat; zoom: number; pitch: number; bearing: number } {
+    const flat = { pitch: 0, bearing: 0 }, tilt = { pitch: 55, bearing: -18 };
+    const around = (points: LngLat[], margin: number, most: number) => {
+      const b = new LngLatBounds();
+      for (const p of points) b.extend(p);
+      const c = this.gl.cameraForBounds(b, { padding: this.padding(margin), bearing: 0, pitch: 0, maxZoom: most } as any);
+      const at = c?.center ? (Array.isArray(c.center) ? c.center : [(c.center as any).lng, (c.center as any).lat]) : DOWNTOWN;
+      return { center: at as LngLat, zoom: c?.zoom ?? 11 };
+    };
+    const lines = this.focus?.filter(inDiagram);
+    if (to === 'diagram') {
+      if (this.station !== null) return { ...this.beside(mid(STATIONS[this.station].bar), 11.6), ...flat };
+      return { ...around(this.diagram.points(lines?.length === 1 ? lines : undefined), 24, 12), ...flat };
+    }
+    if (to === 'orbit') return this.orbitView();
+    const pose = to === '3d' ? tilt : flat;
+    if (this.selected) {
+      const v = this.diagram.shown.find((x) => x.id === this.selected);
+      if (v) return { ...this.beside(this.lastReal.get(v.id) ?? DOWNTOWN, to === '3d' ? 16.4 : 14.5), ...pose };
+    }
+    if (this.station !== null) return { ...this.beside(STATIONS[this.station].at, to === '3d' ? 15.8 : 14.8), ...pose };
+    if (lines?.length) {
+      const view = around(this.morph.points(lines), 40, 14);
+      return { ...view, zoom: view.zoom - (to === '3d' ? 0.45 : 0), ...pose }; // leaning over needs more room
+    }
+    return to === '3d' ? { center: DOWNTOWN, zoom: 14.6, ...tilt } : { center: DOWNTOWN, zoom: innerWidth <= 720 ? 11.2 : 11.7, ...flat };
+  }
+
+  /** A camera that puts a point in the middle of the space the panel leaves free. */
+  private beside(p: LngLat, zoom: number): { center: LngLat; zoom: number } {
+    const pad = this.padding(0), m = metresPerPixel(zoom);
+    return { center: offset(offset(p, 270, ((pad.left - pad.right) / 2) * m), 0, ((pad.top - pad.bottom) / 2) * m), zoom };
+  }
+
+  private lastReal = new Map<string, LngLat>();
+
+  private drawMorph(fleet: Fleet, now: number) {
+    const m = this.morphing!, t = Math.max(0, Math.min(1, (now - m.start) / m.ms)), { gl } = this;
+    const k = m.to === 'diagram' ? 1 - ease(t) : ease(t);
+    const fade = (from: number, to: number) => Math.max(0, Math.min(1, (k - from) / (to - from)));
+    gl.setPaintProperty('d-paper', 'background-opacity', 1 - fade(0.15, 0.8));
+    gl.setPaintProperty('d-lake', 'line-opacity', 1 - fade(0.1, 0.5));
+    for (const [id, full] of [['route', 1], ['route-casing', this.focus ? 0 : 0.7]] as const) gl.setPaintProperty(id, 'line-opacity', full * fade(0.75, 1));
+    gl.setPaintProperty('building-3d', 'fill-extrusion-opacity', this.buildingOpacity * fade(0.7, 1));
+    const vehicles = fleet.frame(now).flatMap(({ v, moving, pos, bearing, along }) => {
+      const spot = this.diagram.place(v.pattern, along);
+      return spot ? [{ id: v.id, r: v.route.id, from: spot.pos, to: pos, fromBearing: spot.bearing, toBearing: bearing, moving }] : [];
+    });
+    this.morph.draw(k, { routes: this.focus, station: this.station, vehicle: this.selected }, vehicles);
+    if (t >= 1) this.settle();
+  }
+
+  /** End a morph, wherever it had got to, and hand over to the ordinary layers. */
+  private settle() {
+    const { gl } = this;
+    this.morphing = null;
+    gl.setPaintProperty('d-paper', 'background-opacity', 1);
+    gl.setPaintProperty('d-lake', 'line-opacity', 1);
+    gl.setPaintProperty('route', 'line-opacity', 1);
+    gl.setPaintProperty('route-casing', 'line-opacity', this.focus ? 0 : 0.7);
+    gl.setPaintProperty('building-3d', 'fill-extrusion-opacity', this.buildingOpacity);
+    this.setLayers();
+    this.morph.show(false);
+    if (this.mode !== 'diagram' && this.mode !== 'orbit') this.following = this.selected;
+  }
+
   /** Frame the whole drawing, or just some of its lines. */
   fitDiagram(routes?: string[]) {
+    this.gl.resize(); // the window may have changed shape a moment ago
     const b = new LngLatBounds();
     for (const p of this.diagram.points(routes)) b.extend(p);
-    this.gl.fitBounds(b, { padding: this.padding(34), duration: this.started && motionOk() ? 600 : 0 });
+    this.clearPadding();
+    this.gl.fitBounds(b, { padding: this.padding(24), duration: this.started && motionOk() ? 600 : 0 });
   }
 
   goStation(ix: number) {
-    const [a, b] = STATIONS[ix].bar;
-    this.go([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], 11.6);
+    if (this.mode === 'diagram') this.go(mid(STATIONS[ix].bar), 11.6);
+    else this.go(STATIONS[ix].at, 14.8);
   }
 
   /** Can this view show that route? */
@@ -385,7 +510,9 @@ export class TransitMap {
   fit(patterns: Pattern[]) {
     const b = new LngLatBounds();
     for (const p of patterns) for (const c of this.net.paths[p.s].line) b.extend(c);
-    if (!b.isEmpty()) this.gl.fitBounds(b, { pitch: 0, bearing: 0, padding: this.padding(40), maxZoom: 14, duration: motionOk() ? 800 : 0 });
+    if (b.isEmpty()) return;
+    if (!this.tilted) this.clearPadding();
+    this.gl.fitBounds(b, { pitch: 0, bearing: 0, padding: this.padding(40), maxZoom: 14, duration: motionOk() ? 800 : 0 });
   }
 
   go(pos: LngLat, zoom = 15) {
@@ -399,9 +526,17 @@ export class TransitMap {
     this.followFrom = performance.now() + (motionOk() ? 750 : 0);
   }
 
-  /** Keep whatever we're showing clear of the panel. */
+  /** Keep whatever we're showing clear of the panel, or of just the search bar when it's closed. */
   private padding(p: number) {
-    return innerWidth <= 720 ? { top: p, left: p, right: p, bottom: p + (document.body.dataset.view === 'home' ? 120 : innerHeight * 0.45) } : { top: p, right: p, bottom: p, left: p + 380 };
+    const home = document.body.dataset.view === 'home';
+    if (innerWidth <= 720) return { top: p + 30, left: p, right: p, bottom: p + (home ? 120 : innerHeight * 0.45) };
+    return home ? { top: p + 56, right: p, bottom: p, left: p } : { top: p + 40, right: p, bottom: p, left: p + (innerWidth < 1000 ? 316 : 380) };
+  }
+
+  /** The camera remembers old padding and adds to it, so clear it without moving the view. */
+  private clearPadding() {
+    const box = this.gl.getContainer();
+    this.gl.jumpTo({ center: this.gl.unproject([box.clientWidth / 2, box.clientHeight / 2]), padding: NO_PADDING });
   }
 }
 

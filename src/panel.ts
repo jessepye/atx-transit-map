@@ -1,6 +1,5 @@
 import type { TripUpdate } from './feed';
-import { LINE_COLOR, STATIONS } from './diagram';
-import { metres } from './geo';
+import { LINE_COLOR, STATIONS, stationStops } from './diagram';
 import { byKind, COLOR, KINDS, tier, type Network, type Route, type Stop } from './network';
 import { STALE_S, type Fleet, type Vehicle } from './vehicles';
 
@@ -36,20 +35,33 @@ export class Panel {
       const el = (e.target as Element).closest<HTMLElement>('[data-go]');
       if (el) this.go(JSON.parse(el.dataset.go!));
     };
-    sign.addEventListener('click', click);
+    sign.addEventListener('click', (e) => {
+      if ((e.target as Element).id === 'toggle') this.setOpen(!document.body.classList.contains('open'));
+      else click(e);
+    });
     body.addEventListener('click', click);
     sign.addEventListener('input', (e) => {
       this.query = (e.target as HTMLInputElement).value;
       this.renderBody();
     });
     sign.addEventListener('focusin', (e) => {
-      if ((e.target as Element).id === 'search') document.body.classList.add('searching');
+      if ((e.target as Element).id === 'search') this.setOpen(true);
     });
+  }
+
+  /** Closed, only the search bar (or the name of what's selected) shows, and the map gets the room. */
+  setOpen(open: boolean) {
+    document.body.classList.toggle('open', open);
+    const button = document.getElementById('toggle');
+    if (!button) return;
+    button.setAttribute('aria-expanded', String(open));
+    button.textContent = open ? 'Hide' : this.view.at === 'home' ? 'Routes' : 'Show';
   }
 
   render() {
     document.body.dataset.view = this.view.at;
     this.sign.innerHTML = this.header();
+    this.setOpen(document.body.classList.contains('open'));
     this.renderBody();
   }
 
@@ -86,11 +98,12 @@ export class Panel {
 
   private header(): string {
     const v = this.view;
+    const toggle = '<button type="button" id="toggle" aria-controls="body"></button>';
     if (v.at === 'home') {
-      return `<h1>Austin, by transit</h1><input id="search" type="search" placeholder="Find a route or stop" aria-label="Find a route or stop" autocomplete="off" value="${esc(this.query)}">`;
+      return `<h1>Austin, by transit</h1><div class="bar">${toggle}<input id="search" type="search" placeholder="Find a route or stop" aria-label="Find a route or stop" autocomplete="off" value="${esc(this.query)}"></div>`;
     }
     const back = this.link({ at: 'home' }, 'All routes', 'back');
-    const sign = (n: string, text: string) => `${back}<h1 class="blind">${n ? `<span>${esc(n)}</span> ` : ''}${esc(text)}</h1>`;
+    const sign = (n: string, text: string) => `<div class="bar">${back}${toggle}</div><h1 class="blind">${n ? `<span>${esc(n)}</span> ` : ''}${esc(text)}</h1>`;
     if (v.at === 'route') {
       const r = this.net.routes.get(v.id)!;
       return sign(r.short, r.name);
@@ -192,7 +205,7 @@ export class Panel {
   /** A station on the diagram stands for every stop around it that its lines use. */
   private station(): string {
     const st = STATIONS[(this.view as Extract<View, { at: 'station' }>).ix];
-    const stops = this.net.stops.filter((s) => metres(s.pos, st.at) < 260 && st.lines.some((r) => s.routes.has(r)));
+    const stops = stationStops(this.net, st);
     const lines = `<h2>Lines here</h2>${this.net.routesAt(st.lines).map((r) => this.routeRow(r, this.live())).join('')}`;
     const list = stops.length ? `<h2>Stops</h2>${stops.map((s) => this.stopRow(s)).join('')}` : '';
     return (this.updates ? this.departures(stops.map((s) => s.ix), 12, st.lines) : this.waiting()) + lines + list;

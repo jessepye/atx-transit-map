@@ -118,6 +118,7 @@ def tidy(s):
     """The feed mixes ALL CAPS and Title Case; settle on one, keeping '27th' and 'UT'."""
     s = re.sub(r"\s+", " ", s).strip()
     s = re.sub(r"[A-Za-z']+", lambda m: m[0].capitalize() if len(m[0]) > 3 and m[0].isupper() else m[0], s)
+    s = s.replace("Willaim", "William")  # misspelled in the feed
     return re.sub(r"(\d)(St|Nd|Rd|Th|ST|ND|RD|TH)\b", lambda m: m[1] + m[2].lower(), s)
 
 

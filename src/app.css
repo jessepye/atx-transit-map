@@ -14,19 +14,26 @@ button { cursor: pointer; }
 :focus-visible { outline: 3px solid var(--amber); outline-offset: -3px; }
 
 #panel {
-  position: fixed; z-index: 2; top: 16px; left: 16px; bottom: 16px; width: 364px;
+  position: fixed; z-index: 2; top: 16px; left: 16px; width: 364px; max-height: calc(100dvh - 32px);
   display: flex; flex-direction: column; background: var(--paper);
   border-radius: 6px; overflow: hidden; box-shadow: 0 6px 28px rgb(32 33 36 / .24);
 }
 #sign { background: var(--ink); color: #fff; padding: 14px 16px 16px; flex: none; }
+[data-view]:not([data-view='home']) #sign { padding-top: 4px; }
+[data-view]:not([data-view='home']) #toggle { margin-right: -12px; }
 #sign h1 { margin: 0; font-size: 25px; font-weight: 600; line-height: 1.12; text-wrap: balance; }
 #sign .blind { color: var(--amber); font-size: 29px; }
 #sign .blind span { color: #fff; margin-right: 6px; }
-#sign input { width: 100%; margin-top: 12px; padding: 10px 12px; font-size: 17px; border: 0; border-radius: 4px; background: #fff; color: var(--ink); }
+.bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+#sign h1 + .bar { margin-top: 12px; }
+#toggle { flex: none; min-height: 44px; min-width: 68px; padding: 0 12px; background: none; border: 0; border-radius: 4px; color: var(--amber); font-weight: 600; }
+#toggle:hover { background: #3c4043; }
+#sign input { flex: 1; min-width: 0; min-height: 44px; padding: 8px 12px; font-size: 17px; border: 0; border-radius: 4px; background: #fff; color: var(--ink); }
 #sign input::placeholder { color: var(--soft); opacity: 1; }
-.back { background: none; border: 0; padding: 8px 12px 8px 0; margin: -8px 0 2px; color: #c4c7cc; text-decoration: underline; text-underline-offset: 3px; }
+.back { background: none; border: 0; min-height: 44px; padding: 0 12px 0 0; color: #c4c7cc; text-decoration: underline; text-underline-offset: 3px; }
 
 #body { overflow-y: auto; overscroll-behavior: contain; padding: 4px 0 20px; flex: 1; }
+body:not(.open) #body { display: none; }
 h2 { font-size: 15px; font-weight: 600; color: var(--soft); margin: 18px 16px 4px; }
 .row, .stopline { display: flex; align-items: center; gap: 12px; width: 100%; padding: 9px 16px; background: none; border: 0; text-align: left; }
 .row { min-height: 48px; }
@@ -57,22 +64,27 @@ h2 + .stopline::before, #body summary + .stopline::before { top: 50%; }
 #status:empty { display: none; }
 .maplibregl-ctrl-attrib { font: 400 12px 'Barlow Semi Condensed', sans-serif; }
 
-/* While orbiting, get out of the way: just the title and search until someone uses them. */
-[data-mode='orbit'][data-view='home']:not(.searching) #panel { bottom: auto; }
-[data-mode='orbit'][data-view='home']:not(.searching) #body { display: none; }
+/* Closed and nothing selected: a slim search bar, level with the buttons on the right. */
+@media (min-width: 721px) {
+  body:not(.open)[data-view='home'] #panel { width: min(300px, 100vw - 390px); }
+  body:not(.open)[data-view='home'] #sign { padding: 0; }
+  body:not(.open)[data-view='home'] #sign input { border-radius: 0 4px 4px 0; margin: 4px 4px 4px 0; min-height: 36px; padding: 4px 12px; }
+  body:not(.open)[data-view='home'] #sign .bar { gap: 0; margin: 0; }
+  body:not(.open)[data-view='home'] h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+@media (min-width: 721px) and (max-width: 999px) {
+  #panel { width: 300px; }
+}
 
 @media (max-width: 720px) {
   #controls button { padding: 0 10px; min-width: 44px; }
-  [data-mode='orbit'][data-view='home']:not(.searching) #panel { bottom: 0; }
-  #panel { top: auto; left: 0; right: 0; bottom: 0; width: auto; height: 46dvh; border-radius: 12px 12px 0 0; }
+  #panel { top: auto; left: 0; right: 0; bottom: 0; width: auto; max-height: none; border-radius: 12px 12px 0 0; }
   #sign { padding: 12px 16px 14px; }
   #sign .blind { font-size: 25px; }
   #body { padding-bottom: calc(20px + env(safe-area-inset-bottom)); }
-  /* At rest, just the title and search. Tapping search opens the list. */
-  [data-view='home']:not(.searching) #panel { height: auto; }
-  [data-view='home']:not(.searching) #sign { padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
-  [data-view='home']:not(.searching) #body { display: none; }
-  .searching #panel { height: 72dvh; }
+  .open #panel { height: 46dvh; }
+  .open[data-view='home'] #panel { height: 72dvh; }
+  body:not(.open) #sign { padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
   #controls { top: calc(12px + env(safe-area-inset-top)); right: 12px; }
   #status { top: calc(66px + env(safe-area-inset-top)); right: 12px; left: 12px; max-width: none; }
   .maplibregl-ctrl-bottom-right { bottom: auto !important; top: calc(66px + env(safe-area-inset-top)); }
