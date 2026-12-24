@@ -28,11 +28,21 @@ export function ago(s: number): string {
 
 const tomorrow = (date: string) => addDays(date, 1);
 
+/**
+ * What to search for so Google Maps opens a stop's own page. Google has the same stop names, from
+ * the same schedule, but no way to link by stop ID. A bare "Riverside/Burton" finds the street
+ * instead, so those need "bus stop" in front; names like "Mueller Tower Station SB" do better without.
+ */
+export function googleName(name: string, id: string, shared: boolean): string {
+  const distinct = /\b(Station|NB|SB|EB|WB|Transit Center|Park & Ride)\b/i.test(name);
+  return `${distinct ? '' : 'bus stop '}${name}${shared ? ` Stop ID: ${id}` : ''}, Austin, TX`;
+}
+
 /** Links out to Google, for what this map can't do: photos of the street, and what's around. */
-export function elsewhere([lon, lat]: LngLat): string {
+function elsewhere([lon, lat]: LngLat, search: string): string {
   const at = `${lat.toFixed(5)}%2C${lon.toFixed(5)}`;
   const link = (href: string, text: string) => `<a href="https://www.google.com/maps/${href}" target="_blank" rel="noopener">${text}</a>`;
-  return `<p class="out">${link(`search/?api=1&amp;query=${at}`, 'Google Maps')}${link(`@?api=1&amp;map_action=pano&amp;viewpoint=${at}`, 'Street View')}</p>`;
+  return `<p class="out">${link(`search/?api=1&amp;query=${esc(encodeURIComponent(search))}`, 'Google Maps')}${link(`@?api=1&amp;map_action=pano&amp;viewpoint=${at}`, 'Street View')}</p>`;
 }
 
 export class Panel {
@@ -243,10 +253,14 @@ export class Panel {
     return `${head}<h2>Next stops</h2>${rows.join('')}`;
   }
 
+  private google(s: Stop) {
+    return googleName(s.name, s.id, this.net.stops.some((x) => x !== s && x.name === s.name));
+  }
+
   private stop(): string {
     const s = this.net.stops[(this.view as Extract<View, { at: 'stop' }>).ix];
     const routes = `<h2>Routes here</h2>${this.net.routesAt(s.routes).map((r) => this.routeRow(r, this.live())).join('')}<p class="note">Stop ID ${esc(s.id)}</p>`;
-    return elsewhere(s.pos) + (this.updates ? this.departures([s.ix], 10) : this.waiting()) + routes;
+    return elsewhere(s.pos, this.google(s)) + (this.updates ? this.departures([s.ix], 10) : this.waiting()) + routes;
   }
 
   /** A station on the diagram stands for every stop around it that its lines use. */
@@ -255,7 +269,9 @@ export class Panel {
     const stops = stationStops(this.net, st);
     const lines = `<h2>Lines here</h2>${this.net.routesAt(st.lines).map((r) => this.routeRow(r, this.live())).join('')}`;
     const list = stops.length ? `<h2>Stops</h2>${stops.map((s) => this.stopRow(s)).join('')}` : '';
-    return elsewhere(st.at) + (this.updates ? this.departures(stops.map((s) => s.ix), 12, st.lines) : this.waiting()) + lines + list;
+    // Google has a page per stop, not per station, so use the stop with the most of its lines
+    const busiest = [...stops].sort((a, b) => st.lines.filter((r) => b.routes.has(r)).length - st.lines.filter((r) => a.routes.has(r)).length)[0];
+    return elsewhere(st.at, busiest ? this.google(busiest) : `${st.at[1]},${st.at[0]}`) + (this.updates ? this.departures(stops.map((s) => s.ix), 12, st.lines) : this.waiting()) + lines + list;
   }
 
   private departures(stops: number[], limit: number, only?: string[]): string {

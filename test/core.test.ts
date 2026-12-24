@@ -5,6 +5,7 @@ import { parseTripUpdates, parseVehicles } from '../src/feed';
 import { Network } from '../src/network';
 import { anchors, LINES, STATIONS } from '../src/diagram';
 import { routeStrands } from '../src/morph';
+import { googleName } from '../src/panel';
 import { Hours, now } from '../src/hours';
 import { Fleet } from '../src/vehicles';
 
@@ -140,4 +141,10 @@ describe('Hours', () => {
     expect(h.reduced('20270115')).toBe(true);
     expect(h.reduced('20270117')).toBe(false);
   });
+});
+
+// Each of these was tried on Google Maps and opened that stop's own page, or a short list with it on top
+it('searches Google for a stop by the name that finds it', () => {
+  expect(googleName('Hyde Park Station (SB)', '5405', false)).toBe('Hyde Park Station (SB), Austin, TX');
+  expect(googleName('Riverside/Burton', '1002', false)).toBe('bus stop Riverside/Burton, Austin, TX');
 });
