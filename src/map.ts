@@ -17,7 +17,7 @@ setWorkerUrl(workerUrl);
 /** Diagram is the subway-style drawing. Map is flat and north-up. 3D is tilted. Orbit is 3D, circling downtown by itself. */
 export type Mode = 'diagram' | 'map' | '3d' | 'orbit';
 
-const DOWNTOWN: LngLat = [-97.7427, 30.2681]; // Congress Avenue around 6th
+const DOWNTOWN: LngLat = [-97.7473, 30.2676]; // Republic Square, where the bus lines meet
 const ORIGIN = MercatorCoordinate.fromLngLat(DOWNTOWN);
 const UNIT = ORIGIN.meterInMercatorCoordinateUnits();
 /**
