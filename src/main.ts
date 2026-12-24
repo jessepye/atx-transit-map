@@ -1,5 +1,7 @@
 import '@fontsource/barlow-semi-condensed/latin-400.css';
 import '@fontsource/barlow-semi-condensed/latin-600.css';
+import '@fontsource/noto-sans/latin-400.css';
+import '@fontsource/noto-sans/latin-700.css';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import './app.css';
 import { fetchFeed, parseTripUpdates, parseVehicles, TRIP_UPDATES, VEHICLES } from './feed';
@@ -131,6 +133,8 @@ async function main() {
   if (import.meta.env.DEV) Object.assign(window, { map, fleet, net });
   panel.render();
   await map.ready();
+  // The morph paints station names itself, so it needs their font
+  void Promise.all([400, 700].map((w) => document.fonts.load(`${w} 34px "Noto Sans"`))).then(() => { if (motionOk()) setTimeout(() => map.prepare(), 2500); });
   map.highlight(null);
   updateService();
   map.setMode('diagram');

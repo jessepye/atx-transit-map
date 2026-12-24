@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { PbfWriter } from 'pbf';
-import { decode, Path, type LngLat } from '../src/geo';
+import { decode, metres, Path, type LngLat } from '../src/geo';
 import { parseTripUpdates, parseVehicles } from '../src/feed';
 import { Network } from '../src/network';
 import { anchors, LINES, STATIONS } from '../src/diagram';
+import { routeStrands } from '../src/morph';
 import { Hours, now } from '../src/hours';
 import { Fleet } from '../src/vehicles';
 
@@ -90,6 +91,26 @@ describe('diagram', () => {
       expect(a.length).toBeGreaterThan(calls.length * 0.9);
       expect(steady(a, dir)).toBe(true);
     }
+  });
+  it('morphs from the drawing to the street, both directions as one line', () => {
+    const at = calls.map((s) => s.at), way = [at, [...at].reverse()];
+    const encode = (pts: LngLat[]) => { let la = 0, lo = 0; return pts.flatMap(([x, y]) => { const [a, b] = [Math.round(y * 1e5), Math.round(x * 1e5)], d = [a - la, b - lo]; [la, lo] = [a, b]; return d; }); };
+    const paths = way.map((w) => new Path(decode(encode(w))));
+    const n = new Network({
+      routes: [{ id: '801', short: '801', name: 'Test', kind: 'rapid', daily: 190 }],
+      stops: way.flatMap((w, d) => w.map((p, i) => [`${d}-${i}`, '', p[1], p[0]])),
+      shapes: way.map(encode),
+      patterns: way.map((w, d) => ({ r: '801', d, h: '', s: d, st: w.map((_, i) => d * at.length + i), sd: paths[d].cum, n: 1 })),
+    }, {});
+    const drawn = new Path(line.path), strands = routeStrands(n, '801');
+    expect(strands).toHaveLength(2);
+    strands.forEach((s, i) => {
+      for (const p of s.from) expect(metres(drawn.at(drawn.locate(p, 0, 50)!).pos, p)).toBeLessThan(30);
+      s.to.forEach((p, j) => expect(metres(paths[i].at(s.real[j]).pos, p)).toBeLessThan(12));
+      expect(Math.max(...s.mid.map((p, j) => metres(p, s.to[j])))).toBeLessThan(12);
+    });
+    // The drawing is covered end to end, so nothing appears or disappears at the start
+    for (const tip of [line.path[0], line.path[line.path.length - 1]]) expect(Math.min(...strands[0].from.map((p) => metres(p, tip)))).toBeLessThan(5);
   });
 });
 

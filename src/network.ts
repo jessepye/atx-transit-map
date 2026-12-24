@@ -16,6 +16,9 @@ export const KINDS: { kind: Kind; label: string; color: string }[] = [
 ];
 export const COLOR = Object.fromEntries(KINDS.map((k) => [k.kind, k.color])) as Record<Kind, string>;
 
+/** Solid pale versions for faded lines: see-through ones build up where routes overlap. */
+export const PALE: Record<Kind, string> = { rail: '#f3cfcc', rapid: '#dfcdf0', local: '#c6d8f1', express: '#c0dcd9', campus: '#eddac7', night: '#d5d7d9' };
+
 /** Rail and Rapid, then local routes that run about every 15 minutes (and Night Owl, the main routes of the small hours), then the rest. */
 export type Tier = 'top' | 'frequent' | 'regular';
 export const tier = (r: Route): Tier => (r.kind === 'rail' || r.kind === 'rapid' ? 'top' : r.daily >= 100 || r.kind === 'night' ? 'frequent' : 'regular');
@@ -60,6 +63,9 @@ export class Network {
     return [...ids].map((id) => this.routes.get(id)!).filter(Boolean).sort(byKind);
   }
 }
+
+/** Which line is drawn over which. Every view uses it, so nothing swaps places between them. */
+export const order = (r: Route) => KINDS.length - rank(r.kind) + (tier(r) === 'frequent' ? 0.5 : 0) + (1000 - Number(r.short)) / 10_000;
 
 const rank = (k: Kind) => KINDS.findIndex((x) => x.kind === k);
 export const byKind = (a: Route, b: Route) => rank(a.kind) - rank(b.kind) || Number(a.short) - Number(b.short);

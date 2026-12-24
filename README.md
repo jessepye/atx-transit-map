@@ -25,7 +25,9 @@ There is no server. GitHub Pages hosts everything except the live data, which th
 | Arrival times | Same, but only while a stop or vehicle is open (~430 KB each) | Every 30 s |
 | Base map | OpenFreeMap tiles, styled in `src/style.ts` | |
 
-The site opens on **Diagram**, a subway-style map of rail, Rapid and the frequent local routes. **Map** shows every route on real streets, **3D** adds buildings and vehicles, and **Orbit** circles downtown by itself. Switching between the diagram and the others slides every line from its drawn shape to its real one (`src/morph.ts`), keeping whatever you've selected in view.
+The site opens on **Diagram**, a subway-style map of rail, Rapid and the frequent local routes. **Map** shows every route on real streets, **3D** adds buildings and vehicles, and **Orbit** circles downtown by itself. Switching between the diagram and the others slides every line from its drawn shape to its real one, keeping whatever you've selected in view.
+
+That morph is `src/morph.ts`. Each line, station, name, badge and bus is one object holding two positions, drawn and real, and a shader blends them all with a single number. At either end it matches the ordinary layers to the pixel, so the swap to and from them doesn't show. The two directions of a route, and its branches, travel as one line and part only near the end, where they use different streets.
 
 The diagram's layout is designed by hand in `scripts/build_diagram.py` (grid coordinates for lines and stations). The script orders and spaces lines that share a street, rounds the corners, finds clear spots for names, and writes `src/diagram.json` and `src/diagram-night.json`, which are committed. The night one is for the Night Owl routes, on dark paper. Rerun it after changing the layout or when a route is redrawn; it stops if a station no longer matches a real stop. `src/diagram.ts` places live vehicles by working out which two stations they're between.
 

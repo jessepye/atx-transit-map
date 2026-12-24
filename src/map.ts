@@ -3,7 +3,7 @@ import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import type { Feature, FeatureCollection } from 'geojson';
 import { Matrix4 } from 'three';
 import { baseStyle, buildings3d, labelLayers, sky } from './style';
-import { COLOR, KINDS, tier, type Network, type Pattern, type Route, type Stop } from './network';
+import { COLOR, KINDS, order, PALE, tier, type Network, type Pattern, type Stop } from './network';
 import { STALE_S, type Fleet, type Vehicle } from './vehicles';
 import { heading, metres, offset, type LngLat } from './geo';
 import { arrowIcon, ICON_RATIO, iconLength, vehicleIcon } from './icons';
@@ -47,8 +47,7 @@ const mid = ([a, b]: [LngLat, LngLat]): LngLat => [(a[0] + b[0]) / 2, (a[1] + b[
 export type Hit = { vehicle: string } | { stop: number } | { station: number } | { routes: string[] } | null;
 
 const kindColor = ['match', ['get', 'kind'], ...KINDS.flatMap((k) => [k.kind, k.color]), '#666'] as unknown as ExpressionSpecification;
-/** Solid pale versions for faded lines: see-through ones build up where routes overlap. */
-const paleColor = ['match', ['get', 'kind'], 'rail', '#f3cfcc', 'rapid', '#dfcdf0', 'local', '#c6d8f1', 'express', '#c0dcd9', 'campus', '#eddac7', '#d5d7d9'] as unknown as ExpressionSpecification;
+const paleColor = ['match', ['get', 'kind'], ...Object.entries(PALE).flat(), '#d5d7d9'] as unknown as ExpressionSpecification;
 /** Less frequent routes get a lighter line. Vehicles keep the full colour. */
 const lineColor = ['case', ['==', ['get', 'tier'], 'regular'], ['match', ['get', 'kind'], 'local', '#8fb5ea', 'express', '#83c0b9', 'campus', '#e2b283', '#b4b8bd'], kindColor] as unknown as ExpressionSpecification;
 const fc = (features: Feature[]): FeatureCollection => ({ type: 'FeatureCollection', features });
@@ -69,7 +68,11 @@ export class TransitMap {
 
   readonly diagram: Diagram;
   private readonly morph: Morph;
-  private morphing: { to: Mode; start: number; ms: number } | null = null;
+  private morphing: { to: Mode; from: number; goal: number; start: number; ms: number } | null = null;
+  /** The service last asked for while a morph was under way. */
+  private waiting: [string[] | null, boolean, boolean] | null = null;
+  /** Station names the diagram had room for, last time we saw it. */
+  private readonly named = new Map<boolean, Set<number>>();
   private station: number | null = null;
   private buildingOpacity = 0.7;
   private running: string[] | null = null;
@@ -82,7 +85,7 @@ export class TransitMap {
   }
 
   constructor(el: HTMLElement, private readonly net: Network, private readonly onPick: (hit: Hit) => void, private readonly onMode: (m: Mode) => void) {
-    this.gl = new MapGL({ container: el, style: baseStyle, center: [-97.735, 30.285], zoom: 11.6, minZoom: 9, maxZoom: 20, maxPitch: 80, attributionControl: false, fadeDuration: 150, canvasContextAttributes: { antialias: true } });
+    this.gl = new MapGL({ container: el, style: baseStyle, center: [-97.735, 30.285], zoom: 11.6, minZoom: 9, maxZoom: 20, maxPitch: 80, attributionControl: false, fadeDuration: 200, canvasContextAttributes: { antialias: true } });
     this.gl.addControl(new AttributionControl({ compact: true, customAttribution: 'Transit data: Texas Open Data Portal. Not an official transit agency map.' }), 'bottom-right');
     const text: [string, string][] = [];
     for (const p of net.patterns) {
@@ -92,7 +95,7 @@ export class TransitMap {
     for (const r of net.routes.values()) this.signs.set(r.id, text.push([r.short, r.name]) - 1);
     this.scene = new VehicleScene(text);
     this.diagram = new Diagram(this.gl, net);
-    this.morph = new Morph(this.gl, net);
+    this.morph = new Morph(this.gl, net, ORIGIN, UNIT, (id) => pill(net.routes.get(id)?.short ?? id, LINE_COLOR.get(id)!, isNight(id) ? '#171a21' : '#fff'));
   }
 
   async ready() {
@@ -102,7 +105,9 @@ export class TransitMap {
     this.mapLayers.push(...this.gl.getStyle().layers.map((l) => l.id), 'vehicle-3d');
     for (const [id, color] of LINE_COLOR) this.gl.addImage(`line-${id}`, pill(this.net.routes.get(id)?.short ?? id, color, isNight(id) ? '#171a21' : '#fff'), { pixelRatio: 2 });
     this.diagram.addLayers();
-    this.morph.addLayers();
+    this.gl.addLayer(this.morph.layer);
+    // Faded by hand during a morph, so the map's own easing would only make them lag
+    for (const [id, p] of [['d-paper', 'background-opacity'], ['d-lake', 'line-opacity'], ['route', 'line-opacity'], ['route-casing', 'line-opacity'], ['route-focus', 'line-opacity'], ['route-focus-casing', 'line-opacity'], ['focus-stop', 'circle-opacity'], ['focus-stop', 'circle-stroke-opacity'], ['building-3d', 'fill-extrusion-opacity']]) this.gl.setPaintProperty(id, `${p}-transition` as any, { duration: 0, delay: 0 });
     // Any grab of the map means "let me drive".
     for (const type of ['mousedown', 'touchstart', 'wheel'] as const) this.gl.on(type, () => {
       this.following = null;
@@ -116,12 +121,11 @@ export class TransitMap {
 
   private addLayers() {
     const { gl, net } = this;
-    const rank = (r: Route) => KINDS.length - KINDS.findIndex((k) => k.kind === r.kind);
-    gl.addSource('routes', { type: 'geojson', data: fc(net.patterns.map((p) => {
+    gl.addSource('routes', { type: 'geojson', data: fc(net.patterns.map((p, ix) => {
       const r = net.routes.get(p.r)!;
-      return { type: 'Feature', properties: { r: p.r, kind: r.kind, tier: tier(r), rank: rank(r) + (tier(r) === 'frequent' ? 0.5 : 0), usual: net.isUsual(p) }, geometry: { type: 'LineString', coordinates: net.paths[p.s].line } };
+      return { type: 'Feature', properties: { r: p.r, kind: r.kind, tier: tier(r), ix, rank: order(r), usual: net.isUsual(p) }, geometry: { type: 'LineString', coordinates: net.paths[p.s].line } };
     })) });
-    gl.addSource('route-names', { type: 'geojson', data: fc([...net.routes.values()].flatMap((r) => net.mainPatterns(r.id).slice(0, 1).map((p) => ({ type: 'Feature' as const, properties: { r: r.id, shield: tier(r) !== 'regular' ? 'shield-main' : r.daily >= 20 ? 'shield-regular' : 'shield-rare', first: -(rank(r) * 1000 + r.daily) }, geometry: { type: 'LineString' as const, coordinates: net.paths[p.s].line } })))) });
+    gl.addSource('route-names', { type: 'geojson', data: fc([...net.routes.values()].flatMap((r) => net.mainPatterns(r.id).slice(0, 1).map((p) => ({ type: 'Feature' as const, properties: { r: r.id, shield: tier(r) !== 'regular' ? 'shield-main' : r.daily >= 20 ? 'shield-regular' : 'shield-rare', first: -(Math.floor(order(r)) * 1000 + r.daily) }, geometry: { type: 'LineString' as const, coordinates: net.paths[p.s].line } })))) });
     gl.addSource('stops', { type: 'geojson', data: fc(net.stops.map((s) => ({ type: 'Feature', properties: { ix: s.ix }, geometry: { type: 'Point', coordinates: s.pos } }))) });
     gl.addSource('focus-stops', { type: 'geojson', data: fc([]) });
     gl.addSource('vehicles', { type: 'geojson', data: fc([]) });
@@ -241,6 +245,7 @@ export class TransitMap {
   }
 
   draw(fleet: Fleet, now: number) {
+    if (this.morph.clock && !this.morphing) this.moveVehicles(fleet, now);
     if (this.morphing) {
       this.drawMorph(fleet, now);
       return;
@@ -319,8 +324,11 @@ export class TransitMap {
   /** Which routes are running at the time being shown, and whether that's the present. */
   setService(running: string[] | null, night: boolean, live: boolean) {
     const same = night === this.night && live === this.live && String(running) === String(this.running);
+    if (this.morphing) {
+      this.waiting = [running, night, live];
+      return;
+    }
     if (same) return;
-    if (this.morphing) this.settle();
     const sheet = this.diagram.night;
     Object.assign(this, { running, night, live });
     this.restyle();
@@ -365,9 +373,10 @@ export class TransitMap {
   }
 
   setMode(mode: Mode, move = true) {
-    if (this.morphing) this.settle();
     const was = this.mode, { gl } = this;
     const flip = (was === 'diagram') !== (mode === 'diagram');
+    // Changing your mind partway just turns the morph around
+    if (this.morphing && !flip) this.settle();
     this.mode = mode;
     this.setGestures();
     this.onMode(mode);
@@ -375,6 +384,8 @@ export class TransitMap {
       this.startMorph(mode);
       return;
     }
+    if (this.morphing) this.settle();
+    this.morph.clock = null;
     this.setLayers();
     this.started = true;
     if (mode === 'diagram') {
@@ -428,25 +439,50 @@ export class TransitMap {
     this.visible(['stop', 'road-name'], mode !== 'orbit');
   }
 
-  /** Slide between the diagram and the real map, with the camera and everything on it moving together. */
+  /** Do the morph's homework early. */
+  prepare() {
+    this.morph.prepare();
+  }
+
+  /** Between two views, 0 is the diagram and 1 is the map. */
+  private progress(now: number): number {
+    const m = this.morphing!;
+    return m.from + (m.goal - m.from) * ease(Math.max(0, Math.min(1, (now - m.start) / m.ms)));
+  }
+
+  /** Turn the diagram into the real map, or back, with the camera moving along. See morph.ts. */
   private startMorph(to: Mode) {
-    const { gl } = this, ms = 2800;
+    const { gl } = this, now = performance.now(), goal = to === 'diagram' ? 0 : 1;
+    const from = this.morphing ? this.progress(now) : 1 - goal, ms = 600 + 2400 * Math.abs(goal - from);
+    const { night } = this.diagram;
+    if (!this.morphing && goal === 1) {
+      const seen = gl.queryRenderedFeatures({ layers: ['d-name', 'd-name-hub'] }).map((f) => Number(f.properties.ix));
+      if (seen.length && !this.focus) this.named.set(night, new Set(seen));
+    }
     gl.stop();
     gl.setMaxZoom(20);
+    this.morph.setLook({
+      routes: this.focus, station: this.station, running: this.running, night, dots: this.focus === null && (to === 'map' || (to === 'diagram' && gl.getPitch() < 20 && gl.getZoom() < dotsBelow('map'))),
+      names: this.named.get(night) ?? new Set(STATIONS.flatMap((s, ix) => (s.main ? [ix] : []))),
+    });
+    this.morphing = { to, from, goal, start: now, ms };
+    this.morph.clock = () => ({ k: this.morphing ? this.progress(performance.now()) : goal, alpha: 1 });
+    // The street map waits underneath a sheet of paper that fades. Of the transit on it, the moving
+    // objects stand in for every line on the diagram, and the rest fades in around them.
     this.visible(this.diagram.layers, false);
     this.visible(this.mapLayers, true);
-    // The street map waits underneath a sheet of paper that fades. Its own transit layers stay
-    // hidden until the end, because the moving copies stand in for them.
-    this.visible([...SHIELDS.map(([id]) => id), 'route-focus', 'route-focus-casing', 'stop', 'focus-stop', 'dot', 'icon', 'arrow', 'pill', 'arrow-3d', 'vehicle-3d'], false);
-    const solid = to !== 'map' && to !== 'diagram';
-    const from3d = to === 'diagram' && gl.getPitch() > 20;
-    this.visible(['building-3d'], solid || from3d);
+    this.visible([...SHIELDS.map(([id]) => id), 'stop', 'dot', 'icon', 'arrow', 'pill', 'arrow-3d', 'vehicle-3d'], false);
+    this.visible(['building-3d'], (to !== 'map' && to !== 'diagram') || (to === 'diagram' && gl.getPitch() > 20));
     this.visible(['d-paper', 'd-lake'], true);
-    this.morph.show(true);
-    this.morphing = { to, start: performance.now(), ms };
-    this.orbitFrom = this.followFrom = performance.now() + ms + 80;
+    const ours = this.morph.patterns(night).map((p) => this.net.patterns.indexOf(p));
+    this.filterRoutes(['!', ['in', ['get', 'ix'], ['literal', ours]]]);
+    this.orbitFrom = this.followFrom = now + ms + 80;
     this.clearPadding();
     gl.easeTo({ ...this.aim(to), duration: ms, easing: ease });
+  }
+
+  private filterRoutes(also: any = true) {
+    for (const id of ['route', 'route-casing']) this.gl.setFilter(id, ['all', ['get', 'usual'], also] as any);
   }
 
   /** Where the camera should end up: on whatever is selected, or the usual view. */
@@ -472,7 +508,7 @@ export class TransitMap {
     }
     if (this.station !== null) return { ...this.beside(STATIONS[this.station].at, to === '3d' ? 15.8 : 14.8), ...pose };
     if (lines?.length) {
-      const view = around(this.morph.points(lines), 40, 14);
+      const view = around(this.morph.extent(lines), 40, 14);
       return { ...view, zoom: view.zoom - (to === '3d' ? 0.45 : 0), ...pose }; // leaning over needs more room
     }
     return to === '3d' ? { center: DOWNTOWN, zoom: 14.6, ...tilt } : { center: DOWNTOWN, zoom: innerWidth <= 720 ? 11.2 : 11.7, ...flat };
@@ -486,34 +522,52 @@ export class TransitMap {
 
   private lastReal = new Map<string, LngLat>();
 
-  private drawMorph(fleet: Fleet, now: number) {
-    const m = this.morphing!, t = Math.max(0, Math.min(1, (now - m.start) / m.ms)), { gl } = this;
-    const k = m.to === 'diagram' ? 1 - ease(t) : ease(t);
-    const fade = (from: number, to: number) => Math.max(0, Math.min(1, (k - from) / (to - from)));
+  /** Fades what stays put during a morph. The moving things are morph.ts's job. */
+  private fades(k: number) {
+    const { gl } = this, fade = (from: number, to: number) => Math.max(0, Math.min(1, (k - from) / (to - from)));
     gl.setPaintProperty('d-paper', 'background-opacity', 1 - fade(0.15, 0.8));
     gl.setPaintProperty('d-lake', 'line-opacity', 1 - fade(0.1, 0.5));
-    for (const [id, full] of [['route', 1], ['route-casing', this.focus ? 0 : 0.7]] as const) gl.setPaintProperty(id, 'line-opacity', full * fade(0.75, 1));
+    // Other routes often share these streets, so they wait until the lines on the move have landed
+    gl.setPaintProperty('route', 'line-opacity', fade(0.99, 1));
+    gl.setPaintProperty('route-casing', 'line-opacity', this.focus ? 0 : 0.7 * fade(0.99, 1));
+    for (const id of ['route-focus', 'route-focus-casing']) gl.setPaintProperty(id, 'line-opacity', fade(0.99, 1));
+    for (const p of ['circle-opacity', 'circle-stroke-opacity'] as const) gl.setPaintProperty('focus-stop', p, fade(0.9, 1));
     gl.setPaintProperty('building-3d', 'fill-extrusion-opacity', this.buildingOpacity * fade(0.7, 1));
-    const vehicles = this.vehicles(fleet, now).flatMap(({ v, moving, pos, bearing, along }) => {
+  }
+
+  private drawMorph(fleet: Fleet, now: number) {
+    this.fades(this.progress(now));
+    this.moveVehicles(fleet, now);
+    if (now >= this.morphing!.start + this.morphing!.ms) this.settle();
+  }
+
+  private moveVehicles(fleet: Fleet, now: number) {
+    const wall = Date.now() / 1000;
+    this.morph.setVehicles(this.vehicles(fleet, now).map(({ v, moving, pos, bearing, along }) => {
       const spot = this.diagram.place(v.pattern, along);
-      return spot ? [{ id: v.id, r: v.route.id, from: spot.pos, to: pos, fromBearing: spot.bearing, toBearing: bearing, moving }] : [];
-    });
-    this.morph.draw(k, { routes: this.focus, station: this.station, running: this.running, night: this.diagram.night }, vehicles);
-    if (t >= 1) this.settle();
+      return { r: v.route.id, kind: v.route.kind, pattern: v.pattern, along, from: spot?.pos ?? null, to: pos, fromBearing: spot?.bearing ?? bearing, toBearing: bearing, moving, stale: wall - v.fix.time > STALE_S };
+    }));
   }
 
   /** End a morph, wherever it had got to, and hand over to the ordinary layers. */
   private settle() {
-    const { gl } = this;
+    const goal = this.mode === 'diagram' ? 0 : 1, done = performance.now();
     this.morphing = null;
-    gl.setPaintProperty('d-paper', 'background-opacity', 1);
-    gl.setPaintProperty('d-lake', 'line-opacity', 1);
-    gl.setPaintProperty('route', 'line-opacity', 1);
-    gl.setPaintProperty('route-casing', 'line-opacity', this.focus ? 0 : 0.7);
-    gl.setPaintProperty('building-3d', 'fill-extrusion-opacity', this.buildingOpacity);
+    this.fades(1);
+    this.gl.setPaintProperty('d-paper', 'background-opacity', 1);
+    this.gl.setPaintProperty('d-lake', 'line-opacity', 1);
+    this.filterRoutes();
     this.setLayers();
-    this.morph.show(false);
+    // Stay on top, looking the same, until the layers underneath have had time to load; then go.
+    this.morph.clock = () => {
+      const t = performance.now() - done;
+      if (t > 650) this.morph.clock = null;
+      return { k: goal, alpha: 1 - Math.max(0, Math.min(1, (t - 350) / 300)) };
+    };
+    this.gl.triggerRepaint();
     if (this.mode !== 'diagram' && this.mode !== 'orbit') this.following = this.selected;
+    if (this.waiting) this.setService(...this.waiting);
+    this.waiting = null;
   }
 
   /** Frame the whole drawing, or just some of its lines. */

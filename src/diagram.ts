@@ -3,7 +3,7 @@ import type { Feature } from 'geojson';
 import raw from './diagram.json';
 import after from './diagram-night.json';
 import { heading, metres, Path, type LngLat } from './geo';
-import type { Network, Pattern } from './network';
+import { order, type Network, type Pattern } from './network';
 
 export interface Station { night: boolean; name: string; at: LngLat; lines: string[]; main: boolean; bar: [LngLat, LngLat]; label: { text: string; side: string; at: LngLat } }
 interface Line { night: boolean; id: string; color: string; path: LngLat[]; stops: [number, number][] }
@@ -15,13 +15,15 @@ interface Line { night: boolean; id: string; color: string; path: LngLat[]; stop
  *
  * There are two sheets: one by day, and one for the Night Owl routes that replace it after midnight.
  */
+/** The size of a grid square in metres, and of a station's name in grid squares. */
+export const UNIT_M = raw.unit, NAME_SIZE = raw.size;
 export const STATIONS = [...raw.stations.map((s) => ({ ...s, night: false })), ...after.stations.map((s) => ({ ...s, night: true }))] as unknown as Station[];
 /** A Night Owl line can appear twice, where it goes out one way and comes back another. */
 export const LINES = [
   ...raw.lines.map((l) => ({ ...l, night: false })),
   ...after.lines.map((l) => ({ ...l, night: true, stops: l.stops.map(([d, ix]) => [d, ix + raw.stations.length]) })),
 ] as unknown as Line[];
-const ENDS = [...raw.ends.map((e) => ({ ...e, night: false })), ...after.ends.map((e) => ({ ...e, night: true }))];
+export const ENDS = [...raw.ends.map((e) => ({ ...e, night: false })), ...after.ends.map((e) => ({ ...e, night: true }))];
 const PATHS = new Map(LINES.map((l) => [l, new Path(l.path)]));
 const NIGHT = new Set(LINES.filter((l) => l.night).map((l) => l.id));
 export const isNight = (route: string) => NIGHT.has(route);
@@ -72,6 +74,7 @@ export const stationStops = (net: Network, s: Station) => net.stops.filter((x) =
 
 const point = (coordinates: LngLat, properties: Record<string, unknown>): Feature => ({ type: 'Feature', properties, geometry: { type: 'Point', coordinates } });
 const line = (coordinates: LngLat[], properties: Record<string, unknown>): Feature => ({ type: 'Feature', properties, geometry: { type: 'LineString', coordinates } });
+const faint = (color: string, paper: string) => `#${[1, 3, 5].map((i) => { const [c, p] = [color, paper].map((x) => parseInt(x.slice(i, i + 2), 16)); return Math.round(p + (c - p) * 0.13).toString(16).padStart(2, '0'); }).join('')}`;
 export const PAPER = ['#ffffff', '#171a21'], IDLE = ['#dfe2e6', '#3a404b'];
 
 export class Diagram {
@@ -138,7 +141,7 @@ export class Diagram {
     const mine = <T extends { night: boolean }>(x: T) => x.night === this.night;
     const stations = STATIONS.map((s, ix) => ({ s, ix })).filter(({ s }) => mine(s));
     return [
-      ['d-lines', LINES.filter(mine).map((l) => line(l.path, { r: l.id, color: l.color }))],
+      ['d-lines', LINES.filter((l) => mine(l) && this.net.routes.has(l.id)).map((l) => line(l.path, { r: l.id, color: l.color, faint: faint(l.color, PAPER[Number(this.night)]), order: order(this.net.routes.get(l.id)!) }))],
       ['d-stations', stations.map(({ s, ix }) => line(s.bar, { ix, lines: s.lines }))],
       ['d-dots', stations.flatMap(({ s, ix }) => (metres(...s.bar) < 5 ? [point(s.bar[0], { ix, lines: s.lines })] : []))],
       ['d-names', stations.map(({ s, ix }) => point(s.label.at, { ix, name: s.label.text, side: s.label.side, main: s.main, lines: s.lines, rank: -s.lines.length }))],
@@ -164,11 +167,10 @@ export class Diagram {
   highlight(routes: string[] | null, station: number | null, running: string[] | null) {
     const { gl } = this;
     const on: any = running ? ['in', ['get', 'r'], ['literal', running]] : true;
-    gl.setPaintProperty('d-line', 'line-color', ['case', on, ['get', 'color'], IDLE[Number(this.night)]]);
-    gl.setLayoutProperty('d-line', 'line-sort-key', ['case', on, 1, 0]);
+    gl.setPaintProperty('d-line', 'line-color', routes ? ['get', 'faint'] : (['case', on, ['get', 'color'], IDLE[Number(this.night)]] as any));
+    gl.setLayoutProperty('d-line', 'line-sort-key', ['+', ['get', 'order'], ['case', on, 20, 0]]);
     const mine: any = routes ? ['in', ['get', 'r'], ['literal', routes]] : ['boolean', false];
     gl.setFilter('d-line-on', mine);
-    gl.setPaintProperty('d-line', 'line-opacity', routes ? 0.13 : 1);
     const calls: any = routes ? ['any', ...routes.map((r) => ['in', r, ['get', 'lines']]), ['==', ['get', 'ix'], station ?? -1]] : null;
     const open: any = running ? ['any', false, ...running.filter(inDiagram).map((r) => ['in', r, ['get', 'lines']])] : true;
     const show: any = routes ? ['case', calls, 1, 0.12] : ['case', open, 1, 0.4];
