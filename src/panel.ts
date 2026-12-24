@@ -1,6 +1,7 @@
 import type { TripUpdate } from './feed';
 import { inDiagram, isNight, LINE_COLOR, STATIONS, stationStops } from './diagram';
 import { addDays, dayName, type Hours, type Moment, now, pace, say, shortDate, time } from './hours';
+import type { LngLat } from './geo';
 import { byKind, COLOR, KINDS, tier, type Network, type Route, type Stop } from './network';
 import { STALE_S, type Fleet, type Vehicle } from './vehicles';
 
@@ -26,6 +27,13 @@ export function ago(s: number): string {
 }
 
 const tomorrow = (date: string) => addDays(date, 1);
+
+/** Links out to Google, for what this map can't do: photos of the street, and what's around. */
+export function elsewhere([lon, lat]: LngLat): string {
+  const at = `${lat.toFixed(5)}%2C${lon.toFixed(5)}`;
+  const link = (href: string, text: string) => `<a href="https://www.google.com/maps/${href}" target="_blank" rel="noopener">${text}</a>`;
+  return `<p class="out">${link(`search/?api=1&amp;query=${at}`, 'Google Maps')}${link(`@?api=1&amp;map_action=pano&amp;viewpoint=${at}`, 'Street View')}</p>`;
+}
 
 export class Panel {
   view: View = { at: 'home' };
@@ -238,7 +246,7 @@ export class Panel {
   private stop(): string {
     const s = this.net.stops[(this.view as Extract<View, { at: 'stop' }>).ix];
     const routes = `<h2>Routes here</h2>${this.net.routesAt(s.routes).map((r) => this.routeRow(r, this.live())).join('')}<p class="note">Stop ID ${esc(s.id)}</p>`;
-    return (this.updates ? this.departures([s.ix], 10) : this.waiting()) + routes;
+    return elsewhere(s.pos) + (this.updates ? this.departures([s.ix], 10) : this.waiting()) + routes;
   }
 
   /** A station on the diagram stands for every stop around it that its lines use. */
@@ -247,7 +255,7 @@ export class Panel {
     const stops = stationStops(this.net, st);
     const lines = `<h2>Lines here</h2>${this.net.routesAt(st.lines).map((r) => this.routeRow(r, this.live())).join('')}`;
     const list = stops.length ? `<h2>Stops</h2>${stops.map((s) => this.stopRow(s)).join('')}` : '';
-    return (this.updates ? this.departures(stops.map((s) => s.ix), 12, st.lines) : this.waiting()) + lines + list;
+    return elsewhere(st.at) + (this.updates ? this.departures(stops.map((s) => s.ix), 12, st.lines) : this.waiting()) + lines + list;
   }
 
   private departures(stops: number[], limit: number, only?: string[]): string {
