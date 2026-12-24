@@ -9,8 +9,7 @@ export interface Vehicle { id: string; route: Route; pattern?: Pattern; fix: Veh
 
 type Place = { along: number } | { pos: LngLat; bearing: number };
 interface Track { v: Vehicle; from: Place; to: Place; start: number; ms: number; speed: number; shown: Shown }
-/** `motion` runs from 0 (stopped) to 1 (moving quickly), eased so it never flickers. */
-interface Shown { pos: LngLat; bearing: number; path?: Path; along?: number; motion?: number }
+interface Shown { pos: LngLat; bearing: number; path?: Path; along?: number }
 
 /**
  * Turns a fix every ~18 s into continuous movement.
@@ -21,7 +20,6 @@ interface Shown { pos: LngLat; bearing: number; path?: Path; along?: number; mot
  */
 export class Fleet {
   private tracks = new Map<string, Track>();
-  private framedAt = 0;
   constructor(private readonly net: Network) {}
 
   update(fixes: VehicleFix[], now: number) {
@@ -78,24 +76,20 @@ export class Fleet {
   }
 
   /** Where everything should be drawn right now. */
-  frame(now: number): ({ v: Vehicle } & Shown)[] {
-    const out: ({ v: Vehicle } & Shown)[] = [];
-    const ease = 1 - Math.exp(-Math.max(0, now - this.framedAt) / 900);
-    this.framedAt = now;
+  frame(now: number): ({ v: Vehicle; moving: boolean } & Shown)[] {
+    const out: ({ v: Vehicle; moving: boolean } & Shown)[] = [];
     for (const t of this.tracks.values()) {
       const k = Math.max(0, Math.min(1, (now - t.start) / t.ms));
       const { from, to } = t;
-      // About 45 km/h counts as full speed. Below walking pace is GPS noise, so call it stopped.
-      const going = (k < 1 || t.ms === 1) && t.speed > 0.8 ? Math.min(1, 0.25 + t.speed / 16) : 0;
-      const before = t.shown.motion ?? 0;
+      // Slower than walking pace is GPS noise, so call it stopped.
+      const moving = (k < 1 || t.ms === 1) && t.speed > 0.8;
       if ('along' in from && 'along' in to) {
         t.shown = this.resolve(t.v, { along: from.along + (to.along - from.along) * k });
       } else {
         const a = this.resolve(t.v, from), b = this.resolve(t.v, to);
         t.shown = { pos: [a.pos[0] + (b.pos[0] - a.pos[0]) * k, a.pos[1] + (b.pos[1] - a.pos[1]) * k], bearing: b.bearing };
       }
-      t.shown.motion = before + (going - before) * ease;
-      out.push({ v: t.v, ...t.shown });
+      out.push({ v: t.v, moving, ...t.shown });
     }
     return out;
   }

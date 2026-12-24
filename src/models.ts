@@ -9,7 +9,7 @@ import { mergeGeometries, toCreasedNormals } from 'three/examples/jsm/utils/Buff
  * manufacturer's product, and carry no agency logo: the data licence doesn't allow one.
  */
 export type Part = 'paint' | 'trim' | 'metal' | 'glass' | 'lamp' | 'sign';
-export type ModelName = 'bus' | 'articFront' | 'articRear' | 'railcar' | 'railPower';
+export type ModelName = 'bus' | 'articFront' | 'articRear' | 'railcar' | 'railPower' | 'arrowMoving' | 'arrowStopped';
 export type Model = Partial<Record<Part, THREE.BufferGeometry>>;
 
 const WHITE = '#e9eaec', RUBBER = '#141416', GREY = '#85898f', STEEL = '#b9bdc3';
@@ -339,7 +339,20 @@ function railPower(): Model {
   return b.build();
 }
 
-export const buildModels = (): Record<ModelName, Model> => ({ bus: bus(), articFront: articFront(), articRear: articRear(), railcar: railcar(), railPower: railPower() });
+/** Lies on the road ahead of a vehicle: solid when it's moving, hollow when it's stopped. */
+function arrow(moving: boolean): Model {
+  const b = new Builder();
+  const layer = (grow: number, z: number, color: string) => {
+    const s = new THREE.Shape([[0, 3.2 + grow * 1.5], [2.7 + grow * 1.25, -1.6 - grow], [0, -0.3 - grow * 0.9], [-2.7 - grow * 1.25, -1.6 - grow]].map(([x, y]) => new THREE.Vector2(x, y)));
+    b.add('lamp', new THREE.ExtrudeGeometry(s, { depth: 0.25, bevelEnabled: false }).translate(0, 0, z), color);
+  };
+  layer(0.5, 0.05, '#ffffff');
+  layer(0, 0.3, '#202124');
+  if (!moving) layer(-0.55, 0.55, '#ffffff');
+  return b.build();
+}
+
+export const buildModels = (): Record<ModelName, Model> => ({ bus: bus(), articFront: articFront(), articRear: articRear(), railcar: railcar(), railPower: railPower(), arrowMoving: arrow(true), arrowStopped: arrow(false) });
 
 /**
  * What each kind of vehicle is made of. `joints` are the ends and hinges, in metres ahead of the

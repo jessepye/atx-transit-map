@@ -1,11 +1,10 @@
 import * as THREE from 'three';
-import { Trails, type Trail } from './trails';
 import { buildModels, interiorTexture, signAtlas, type ModelName, type Part } from './models';
 
 export interface Placement { model: ModelName; x: number; y: number; heading: number; scale: number; color: string; sign: number; selected: boolean; stale: boolean }
 
 const PARTS: Part[] = ['paint', 'trim', 'metal', 'glass', 'lamp', 'sign'];
-const SIZE: Record<ModelName, [number, number]> = { bus: [2.6, 12.2], articFront: [2.6, 10], articRear: [2.6, 7.3], railcar: [2.9, 17.5], railPower: [2.9, 4.3] };
+const SIZE: Record<ModelName, [number, number]> = { bus: [2.6, 12.2], articFront: [2.6, 10], articRear: [2.6, 7.3], railcar: [2.9, 17.5], railPower: [2.9, 4.3], arrowMoving: [0, 0], arrowStopped: [0, 0] };
 
 /**
  * The 3D vehicles. Every copy of a part is drawn in one go (instancing), so a few hundred
@@ -19,8 +18,6 @@ export class VehicleScene {
   private readonly shadows = new Map<ModelName, THREE.InstancedMesh>();
   private readonly signs = new Map<ModelName, THREE.InstancedBufferAttribute>();
   private readonly atlas: ReturnType<typeof signAtlas>;
-  private readonly ground = new THREE.Scene();
-  private readonly trails = new Trails();
   private readonly vehicles = new THREE.Group();
   private readonly capacity = 400;
 
@@ -54,6 +51,7 @@ export class VehicleScene {
       }
       this.meshes.set(name, list);
       const [w, l] = SIZE[name];
+      if (!w) continue; // arrows cast no shadow
       const shadow = new THREE.InstancedMesh(new THREE.PlaneGeometry(w + 2.6, l + 2.6).translate(0.25, -0.1, 0.03), softShadow(w, l), this.capacity);
       shadow.setColorAt(0, new THREE.Color());
       shadow.frustumCulled = false;
@@ -62,7 +60,6 @@ export class VehicleScene {
       this.vehicles.add(shadow);
     }
     this.scene.add(this.vehicles);
-    this.ground.add(this.trails.mesh);
     this.scene.add(new THREE.HemisphereLight('#dfeaf7', '#c4c2bc', 1.3));
     const sun = new THREE.DirectionalLight('#fff3df', 2.9); // mid-afternoon, from the south-west
     sun.position.set(-0.8, -0.75, 1.1);
@@ -81,12 +78,6 @@ export class VehicleScene {
     this.renderer.resetState();
   }
 
-  setTrails(list: Trail[], seconds: number, white: number, withVehicles: boolean) {
-    this.vehicles.visible = withVehicles;
-    this.trails.white.value = white;
-    this.trails.set(list, seconds);
-  }
-
   place(list: Placement[]) {
     const count = new Map<ModelName, number>();
     const m = new THREE.Matrix4(), q = new THREE.Quaternion(), up = new THREE.Vector3(0, 0, 1), s = new THREE.Vector3(), p = new THREE.Vector3(), c = new THREE.Color();
@@ -99,15 +90,16 @@ export class VehicleScene {
         mesh.setMatrixAt(i, m);
         if (mesh.instanceColor) mesh.setColorAt(i, c.set(v.color).lerp(GREYED, v.stale ? 0.65 : 0));
       }
-      const shadow = this.shadows.get(v.model)!;
-      shadow.setMatrixAt(i, m);
-      shadow.setColorAt(i, c.set(v.selected ? '#ffb020' : '#20262c'));
+      const shadow = this.shadows.get(v.model);
+      shadow?.setMatrixAt(i, m);
+      shadow?.setColorAt(i, c.set(v.selected ? '#ffb020' : '#20262c'));
       this.signs.get(v.model)?.setXY(i, ...this.atlas.offset(v.sign));
     }
     for (const [name, meshes] of this.meshes) {
       const n = count.get(name) ?? 0, cell = this.signs.get(name);
       if (cell) cell.needsUpdate = true;
-      for (const mesh of [...meshes, this.shadows.get(name)!]) {
+      const shadow = this.shadows.get(name);
+      for (const mesh of shadow ? [...meshes, shadow] : meshes) {
         mesh.count = n;
         mesh.instanceMatrix.needsUpdate = true;
         if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
@@ -130,8 +122,7 @@ export class VehicleScene {
     this.camera.projectionMatrix.multiplyMatrices(toClip, this.camera.matrix);
     this.camera.projectionMatrixInverse.copy(this.camera.projectionMatrix).invert();
     this.renderer.resetState();
-    this.renderer.render(this.ground, this.camera); // first, so everything else sits on top
-    if (this.vehicles.visible) this.renderer.render(this.scene, this.camera);
+    this.renderer.render(this.scene, this.camera);
     this.renderer.resetState();
   }
 

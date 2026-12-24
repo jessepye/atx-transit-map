@@ -6,9 +6,8 @@ import { baseStyle, buildings3d, labelLayers, sky } from './style';
 import { COLOR, KINDS, type Network, type Pattern, type Route, type Stop } from './network';
 import { STALE_S, type Fleet, type Vehicle } from './vehicles';
 import { heading, metres, offset, type LngLat } from './geo';
-import { ICON_RATIO, pointer, vehicleIcon } from './icons';
+import { arrowIcon, ICON_RATIO, iconLength, vehicleIcon } from './icons';
 import { TRAINSETS } from './models';
-import { Trails, type Trail } from './trails';
 import { VehicleScene, type Placement } from './scene';
 
 setWorkerUrl(workerUrl);
@@ -20,7 +19,18 @@ const DOWNTOWN: LngLat = [-97.7427, 30.2681]; // Congress Avenue around 6th
 const ORIGIN = MercatorCoordinate.fromLngLat(DOWNTOWN);
 const UNIT = ORIGIN.meterInMercatorCoordinateUnits();
 const SHOW_VEHICLES = 10.4; // zoomed out past this, a dot is all there's room for
-const LAP_S = 240; // one full circle, in seconds
+/**
+ * How much larger than life the 3D vehicles are, at every zoom. At 2.5x a bus is about 6.5 m
+ * wide: easy to spot, and still within its own side of a downtown street.
+ */
+const SCALE = 2.5;
+const FAR_3D = 16.2; // zoomed out past this, the model arrows are too small to read
+const LAP_S = 110; // one full circle, in seconds
+
+const metresPerPixel = (zoom: number) => (156543 * Math.cos((30.27 * Math.PI) / 180)) / 2 ** zoom / 2;
+
+/** Pixels from the ground up to a vehicle's number label in 3D. */
+const lift = (zoom: number) => 14 + 2 ** (zoom - 12);
 
 export type Hit = { vehicle: string } | { stop: number } | { routes: string[] } | null;
 
@@ -101,16 +111,21 @@ export class TransitMap {
     const fade: any = ['case', ['get', 'dim'], 0, ['get', 'stale'], 0.45, 1];
     gl.addLayer({ id: 'dot', type: 'circle', source: 'vehicles', maxzoom: SHOW_VEHICLES, paint: { 'circle-radius': ['case', ['get', 'sel'], 8, 4.5], 'circle-color': kindColor, 'circle-stroke-color': '#fff', 'circle-stroke-width': 1.5, 'circle-opacity': fade, 'circle-stroke-opacity': fade } });
     // In 3D the number floats over the model. On the flat map the icon is the vehicle.
-    gl.addLayer({ id: 'pill', type: 'symbol', source: 'vehicles', minzoom: SHOW_VEHICLES, layout: { visibility: 'none', 'icon-image': ['concat', ['case', ['get', 'sel'], 'sel-', 'pill-'], ['get', 'r']], 'icon-offset': [0, -44], 'icon-allow-overlap': true, 'icon-ignore-placement': true, 'symbol-sort-key': ['get', 'order'] }, paint: { 'icon-opacity': fade } });
+    // Sit just above a roof whose height on screen doubles with each zoom level
+    const above: any = ['interpolate', ['exponential', 2], ['zoom'], 12, ['literal', [0, -lift(12)]], 20, ['literal', [0, -lift(20)]]];
+    gl.addLayer({ id: 'pill', type: 'symbol', source: 'vehicles', minzoom: SHOW_VEHICLES, layout: { visibility: 'none', 'icon-image': ['concat', ['case', ['get', 'sel'], 'sel-', 'pill-'], ['get', 'r']], 'icon-offset': above, 'icon-allow-overlap': true, 'icon-ignore-placement': true, 'symbol-sort-key': ['get', 'order'] }, paint: { 'icon-opacity': fade } });
     const grow: any = ['interpolate', ['linear'], ['zoom'], SHOW_VEHICLES, 0.55, 12, 0.8, 14, 1.05, 17, 1.3];
-    gl.addLayer({ id: 'pointer', type: 'symbol', source: 'vehicles', minzoom: 11.8, layout: { 'icon-image': ['concat', 'pointer-', ['get', 'kind']], 'icon-size': grow, 'icon-rotate': ['get', 'bearing'], 'icon-rotation-alignment': 'map', 'icon-offset': ['match', ['get', 'kind'], ['rail', 'rapid'], ['literal', [0, -34]], ['literal', [0, -29]]], 'icon-allow-overlap': true, 'icon-ignore-placement': true }, paint: { 'icon-opacity': fade } });
-    gl.addLayer({ id: 'icon', type: 'symbol', source: 'vehicles', minzoom: SHOW_VEHICLES, layout: { 'icon-image': ['concat', 'icon-', ['get', 'face'], ['case', ['get', 'sel'], '-sel-', '-'], ['get', 'r']], 'icon-size': grow, 'icon-allow-overlap': true, 'icon-ignore-placement': true, 'symbol-sort-key': ['get', 'order'] }, paint: { 'icon-opacity': fade } });
+    const ahead: any = ['match', ['get', 'kind'], ...KINDS.flatMap((k) => [k.kind, ['literal', [0, -(iconLength(k.kind) / 2 + 11)]]]), ['literal', [0, -34]]];
+    const turned: any = { 'icon-size': grow, 'icon-rotation-alignment': 'map', 'icon-pitch-alignment': 'map', 'icon-allow-overlap': true, 'icon-ignore-placement': true, 'symbol-sort-key': ['get', 'order'] };
+    gl.addLayer({ id: 'arrow', type: 'symbol', source: 'vehicles', minzoom: SHOW_VEHICLES, layout: { ...turned, 'icon-image': ['case', ['get', 'moving'], 'arrow-moving', 'arrow-stopped'], 'icon-rotate': ['get', 'bearing'], 'icon-offset': ahead }, paint: { 'icon-opacity': fade } });
+    // From a distance in 3D the arrow rides on the number label, aimed the way the vehicle is going on screen
+    gl.addLayer({ id: 'arrow-3d', type: 'symbol', source: 'vehicles', minzoom: SHOW_VEHICLES, maxzoom: FAR_3D, layout: { ...turned, visibility: 'none', 'icon-size': 0.8, 'icon-rotation-alignment': 'viewport', 'icon-pitch-alignment': 'viewport', 'icon-image': ['case', ['get', 'moving'], 'arrow-moving', 'arrow-stopped'], 'icon-rotate': ['get', 'aim'], 'icon-offset': ['array', 'number', 2, ['get', 'aimAt']] }, paint: { 'icon-opacity': fade } }, 'pill');
+    gl.addLayer({ id: 'icon', type: 'symbol', source: 'vehicles', minzoom: SHOW_VEHICLES, layout: { ...turned, 'icon-image': ['concat', 'icon-', ['case', ['get', 'flip'], 'flip-', ''], ['case', ['get', 'sel'], 'sel-', ''], ['get', 'r']], 'icon-rotate': ['-', ['get', 'bearing'], 90] }, paint: { 'icon-opacity': fade } });
 
-    for (const k of KINDS) gl.addImage(`pointer-${k.kind}`, pointer(k.color), { pixelRatio: ICON_RATIO });
+    for (const moving of [true, false]) gl.addImage(`arrow-${moving ? 'moving' : 'stopped'}`, arrowIcon(moving), { pixelRatio: ICON_RATIO });
     for (const r of net.routes.values()) {
-      for (const face of ['left', 'right'] as const) {
-        gl.addImage(`icon-${face}-${r.id}`, vehicleIcon(r.short, r.kind, COLOR[r.kind], face, false), { pixelRatio: ICON_RATIO });
-        gl.addImage(`icon-${face}-sel-${r.id}`, vehicleIcon(r.short, r.kind, COLOR[r.kind], face, true), { pixelRatio: ICON_RATIO });
+      for (const flip of [false, true]) {
+        for (const sel of [false, true]) gl.addImage(`icon-${flip ? 'flip-' : ''}${sel ? 'sel-' : ''}${r.id}`, vehicleIcon(r.short, r.kind, COLOR[r.kind], flip, sel), { pixelRatio: ICON_RATIO });
       }
       gl.addImage(`pill-${r.id}`, pill(r.short, COLOR[r.kind], '#fff'), { pixelRatio: 2 });
       gl.addImage(`sel-${r.id}`, pill(r.short, '#202124', '#ffb938'), { pixelRatio: 2 });
@@ -128,7 +143,7 @@ export class TransitMap {
     if (this.gl.getZoom() > SHOW_VEHICLES) {
       // The vehicle itself is a target, not only its label.
       const [best] = this.shown.filter((s) => !s.dim).map((s) => { const p = this.gl.project(s.pos); return { id: s.id, off: Math.hypot(p.x - x, p.y - y) }; }).sort((a, b) => a.off - b.off);
-      if (best && best.off < (this.tilted ? 26 : 18)) return { vehicle: best.id };
+      if (best && best.off < (this.tilted ? Math.max(20, (12 * SCALE) / metresPerPixel(this.gl.getZoom())) : 18)) return { vehicle: best.id };
     }
     const usable = near(['dot', this.tilted ? 'pill' : 'icon'], 6).filter((f) => !f.properties.dim);
     if (usable.length) return { vehicle: String(usable[0].properties.id) };
@@ -144,6 +159,7 @@ export class TransitMap {
       id: 'vehicle-3d', type: 'custom', renderingMode: '3d',
       onAdd: (map, gl) => this.scene.init(map.getCanvas(), gl as WebGL2RenderingContext),
       render: (_gl, args) => {
+        if (!this.tilted) return;
         const toClip = new Matrix4().fromArray(args.defaultProjectionData.mainMatrix as unknown as number[]).multiply(toWorld);
         this.scene.render(toClip);
       },
@@ -151,57 +167,63 @@ export class TransitMap {
   }
 
   draw(fleet: Fleet, now: number) {
-    const wall = Date.now() / 1000, zoom = this.gl.getZoom();
-    const metresPerPx = (156543 * Math.cos(0.528)) / 2 ** zoom / 2;
-    // At real size a bus is a few pixels long until you're very close, so scale it up to stay
-    // legible, easing back toward true size as you zoom in.
-    const scale = Math.max(1.5, (74 * metresPerPx) / 12.2);
+    const wall = Date.now() / 1000, zoom = this.gl.getZoom(), turn = this.gl.getBearing();
+    const metresPerPx = metresPerPixel(zoom);
     const c = this.gl.getCenter(), middle: LngLat = [c.lng, c.lat];
-    const points: Feature[] = [], models: Placement[] = [], trails: Trail[] = [];
+    const points: Feature[] = [], models: Placement[] = [];
     const local = (p: LngLat): [number, number] => { const m = MercatorCoordinate.fromLngLat(p); return [(m.x - ORIGIN.x) / UNIT, -(m.y - ORIGIN.y) / UNIT]; };
     this.shown = [];
-    for (const { v, pos: centre, bearing, path, along, motion = 0 } of fleet.frame(now)) {
+    for (const { v, moving, pos: centre, bearing, path, along } of fleet.frame(now)) {
       const { kind } = v.route;
       const dim = this.focus !== null && !this.focus.includes(v.route.id);
       const selected = v.id === this.selected, stale = wall - v.fix.time > STALE_S;
-      // Keep to the right, so buses going opposite ways don't drive through each other.
-      const lane = this.tilted && kind !== 'rail' ? 1.6 * scale : 0;
-      const pos = lane ? offset(centre, bearing + 90, lane) : centre;
-      // Tilted, the view runs to the horizon. Leave out what's too far away to read.
-      if (this.tilted && !selected && zoom > 13 && metres(pos, middle) > 1700 * metresPerPx) continue;
-      this.shown.push({ id: v.id, pos, dim });
-      points.push({ type: 'Feature', properties: { id: v.id, r: v.route.id, kind, bearing, face: Math.sin((bearing * Math.PI) / 180) < -0.02 ? 'left' : 'right', dim, sel: selected, stale, order: selected ? 9 : kind === 'rail' ? 2 : kind === 'rapid' ? 1 : 0 }, geometry: { type: 'Point', coordinates: pos } });
-      const set = TRAINSETS[kind === 'rail' ? 'rail' : kind === 'rapid' ? 'artic' : 'bus'];
-      const size = kind === 'rail' ? scale * 0.75 : scale; // trains are three times longer already
       const at = (d: number) => (path ? path.beyond(along! + d) : offset(centre, bearing, d));
-      if (!dim && motion > 0.03) {
-        const tail = (this.tilted ? 230 : zoom < 12 ? 55 : 115) * metresPerPx * motion;
-        const start = this.tilted ? set.joints.at(-1)! * size * 0.85 : 0; // in 3D, from the back bumper
-        const trail: [number, number][] = [];
-        for (let i = 0; i < Trails.STEPS; i++) {
-          const p = at(start - tail * (1 - i / (Trails.STEPS - 1)));
-          trail.push(local(lane ? offset(p, bearing + 90, lane) : p));
-        }
-        trails.push({ points: trail, color: COLOR[kind], half: this.tilted ? 2.9 * size : (zoom < 12 ? 7 : 13) * metresPerPx, strength: Math.min(1, motion * 1.6) });
+      // Sight along the length of the vehicle, so it turns smoothly through a kink in the line.
+      const reach = this.tilted ? 6 * SCALE : 20 * metresPerPx;
+      const facing = heading(at(-reach), at(reach));
+      // Keep to the right, so vehicles going opposite ways don't drive through each other.
+      const lane = kind === 'rail' ? 0 : this.tilted ? 1.6 * SCALE : 7 * metresPerPx;
+      const pos = lane ? offset(centre, facing + 90, lane) : centre;
+      // Tilted, the view runs to the horizon. Leave out what's too far away to read.
+      if (this.tilted && !selected && zoom > 13 && metres(pos, middle) > 2600 * metresPerPx) continue;
+      this.shown.push({ id: v.id, pos, dim });
+      // Numbers read left to right, or bottom to top, however the vehicle and the map are turned.
+      const onScreen = (((facing - turn) % 360) + 360) % 360;
+      let aim = 0, aimAt = [0, 0];
+      if (this.tilted && zoom < FAR_3D) {
+        const from = this.gl.project(pos), to = this.gl.project(offset(pos, facing, 20));
+        const a = Math.atan2(to.x - from.x, from.y - to.y), up = lift(zoom);
+        aim = (a * 180) / Math.PI;
+        // Offsets turn with the icon, so undo the turn for the part that should stay upright.
+        aimAt = [-up * Math.sin(a), -22 - up * Math.cos(a)].map((n) => n / 0.8);
       }
+      points.push({ type: 'Feature', properties: { id: v.id, r: v.route.id, kind, bearing: facing, aim, aimAt, flip: onScreen > 181 && onScreen < 359, moving, dim, sel: selected, stale, order: selected ? 9 : kind === 'rail' ? 2 : kind === 'rapid' ? 1 : 0 }, geometry: { type: 'Point', coordinates: pos } });
       if (!this.tilted || dim || zoom < 12) continue;
+
+      const set = TRAINSETS[kind === 'rail' ? 'rail' : kind === 'rapid' ? 'artic' : 'bus'];
       const sign = this.signs.get(`${v.route.id}|${v.pattern?.h}`) ?? this.signs.get(v.route.id)!;
-      const joints = set.joints.map((j) => {
-        const [a, p, b] = [j - 5, j, j + 5].map((d) => at(d * size));
-        return lane ? offset(p, heading(a, b) + 90, lane) : p;
-      });
+      const look = { color: COLOR[kind], scale: SCALE, sign, selected, stale };
+      const inLane = (d: number) => {
+        const way = heading(at(d - 5 * SCALE), at(d + 5 * SCALE));
+        return { p: lane ? offset(at(d), way + 90, lane) : at(d), way };
+      };
+      const joints = set.joints.map((j) => inLane(j * SCALE).p);
       set.sections.forEach((part, i) => {
         const [front, back] = [joints[i], joints[i + 1]];
         const [x, y] = local([(front[0] + back[0]) / 2, (front[1] + back[1]) / 2]);
-        models.push({ model: part.model, x, y, heading: heading(back, front) + (part.turned ? 180 : 0), color: COLOR[kind], scale: size, sign, selected, stale });
+        models.push({ ...look, model: part.model, x, y, heading: heading(back, front) + (part.turned ? 180 : 0) });
       });
+      if (zoom < FAR_3D) continue;
+      const tip = inLane((set.joints[0] + 4) * SCALE), [x, y] = local(tip.p);
+      models.push({ ...look, model: moving ? 'arrowMoving' : 'arrowStopped', x, y, heading: tip.way });
     }
     (this.gl.getSource('vehicles') as GeoJSONSource | undefined)?.setData(fc(points));
-    this.scene.setTrails(trails, motionOk() ? now / 1000 : 0, this.tilted ? 0.4 : 0.92, this.tilted);
-    if (this.tilted) this.scene.place(models);
+    if (this.tilted) {
+      this.scene.place(models);
+      this.gl.triggerRepaint();
+    }
     const lead = this.following && this.shown.find((s) => s.id === this.following);
     if (lead && now > this.followFrom) this.gl.setCenter(lead.pos);
-    this.gl.triggerRepaint();
   }
 
   /** Advance the orbit. Called every animation frame. */
@@ -228,8 +250,8 @@ export class TransitMap {
   setMode(mode: Mode, move = true) {
     this.mode = mode;
     const on = this.tilted, { gl } = this;
-    gl.setLayoutProperty('pill', 'visibility', on ? 'visible' : 'none');
-    for (const id of ['icon', 'pointer']) gl.setLayoutProperty(id, 'visibility', on ? 'none' : 'visible');
+    for (const id of ['pill', 'arrow-3d']) gl.setLayoutProperty(id, 'visibility', on ? 'visible' : 'none');
+    for (const id of ['icon', 'arrow']) gl.setLayoutProperty(id, 'visibility', on ? 'none' : 'visible');
     gl.setLayoutProperty('building-3d', 'visibility', on ? 'visible' : 'none');
     gl.setLayoutProperty('building', 'visibility', on ? 'none' : 'visible');
     // Orbit is for looking, so drop the small print.
@@ -244,7 +266,7 @@ export class TransitMap {
     const none = { top: 0, right: 0, bottom: 0, left: 0 };
     const duration = motionOk() ? 1400 : 0;
     this.orbitFrom = performance.now() + duration + 50; // let the camera arrive before it turns
-    if (mode === 'orbit') gl.easeTo({ center: DOWNTOWN, zoom: innerWidth <= 720 ? 15 : 15.5, pitch: 71, bearing: gl.getBearing() || -20, padding: none, duration });
+    if (mode === 'orbit') gl.easeTo({ center: DOWNTOWN, zoom: innerWidth <= 720 ? 14.7 : 15.1, pitch: 71, bearing: gl.getBearing() || -20, padding: none, duration });
     else if (mode === '3d') gl.easeTo({ pitch: 58, bearing: gl.getBearing() || -18, zoom: Math.max(gl.getZoom(), 14.6), duration });
     else gl.easeTo({ pitch: 0, bearing: 0, zoom: Math.min(gl.getZoom(), 14), duration });
   }
